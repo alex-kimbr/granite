@@ -1,0 +1,61 @@
+#!/usr/bin/env python
+
+env = SConscript(
+    "thirdparty/godot-cpp/SConstruct",
+    exports=[],
+)
+
+# C++20 + include paths for Granite + meshoptimizer + clusterlod.h
+env.Append(
+    CPPPATH=[
+        "src/",
+        "thirdparty/meshoptimizer/src/",
+        "thirdparty/meshoptimizer/demo/",
+    ]
+)
+
+is_debug = env["target"] == "template_debug"
+godot_cpp_libs = []
+if env["platform"] == "windows" and not env.get("use_mingw", False):
+    cxx_flags = ["/std:c++20", "/utf-8"]
+    if not is_debug:
+        cxx_flags.append("/O2")
+    env.Append(CXXFLAGS=cxx_flags)
+else:
+    cxx_flags = ["-std=c++20"]
+    if not is_debug:
+        cxx_flags.append("-O3")
+    env.Append(CXXFLAGS=cxx_flags)
+    if env["platform"] == "windows":
+        # Remove --gc-sections so lld preserves godot-cpp's EngineClassRegistration static constructors,
+        # and link libgodot-cpp with --whole-archive so every engine class callback is registered.
+        env["LINKFLAGS"] = [f for f in env["LINKFLAGS"] if f != "-Wl,--gc-sections"]
+        env.Append(LINKFLAGS=["-static"])
+        if env.get("LIBS"):
+            godot_cpp_libs = list(env["LIBS"])
+            env["LIBS"] = []
+            env.Append(LINKFLAGS=["-Wl,--whole-archive"] + [str(lib) for lib in godot_cpp_libs] + ["-Wl,--no-whole-archive"])
+
+# Compile meshoptimizer sources (including meshletutils.cpp for cluster bounds & meshlet optimization)
+meshopt_sources = Glob("thirdparty/meshoptimizer/src/*.cpp")
+
+granite_sources = Glob("src/*.cpp")
+sources = granite_sources + meshopt_sources
+
+if env["platform"] == "macos":
+    library = env.SharedLibrary(
+        "bin/libgranite.{}.{}.framework/libgranite.{}.{}".format(
+            env["platform"], env["target"], env["platform"], env["target"]
+        ),
+        source=sources,
+    )
+else:
+    library = env.SharedLibrary(
+        "bin/libgranite{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+        source=sources,
+    )
+
+if godot_cpp_libs:
+    Depends(library, godot_cpp_libs)
+
+Default(library)

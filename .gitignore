@@ -1,0 +1,29 @@
+﻿# Build artifacts
+*.o
+*.obj
+*.os
+*.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.so
+*.dylib
+*.dll
+*.exe
+.sconsign*
+addons/granite/bin/*
+!addons/granite/bin/.gitkeep
+addons/granite/thirdparty/extension_api.json
+
+# Godot
+.godot/
+*.uid
+*.import
+_granite_*/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.vs/

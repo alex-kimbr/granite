@@ -1,0 +1,6 @@
+[submodule "addons/granite/thirdparty/godot-cpp"]
+	path = addons/granite/thirdparty/godot-cpp
+	url = https://github.com/godotengine/godot-cpp.git
+[submodule "addons/granite/thirdparty/meshoptimizer"]
+	path = addons/granite/thirdparty/meshoptimizer
+	url = https://github.com/zeux/meshoptimizer.git
