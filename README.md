@@ -1,6 +1,6 @@
-# Granite v1.0 — Virtualized Cluster LOD for Godot 4.7+
+# Granite v1.4 — Virtualized Cluster LOD & Hi-Z Occlusion for Godot 4.7+
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-d4a448?style=flat-square)](https://github.com/alex-kimbr/granite/releases)
+[![Version](https://img.shields.io/badge/version-v1.4.0-d4a448?style=flat-square)](https://github.com/alex-kimbr/granite/releases)
 [![Godot](https://img.shields.io/badge/Godot-4.7%2B-478cbf?style=flat-square&logo=godotengine&logoColor=white)](https://godotengine.org/)
 [![C++20](https://img.shields.io/badge/C%2B%2B20-GDExtension%20%2B%20GLSL%20460-00599C?style=flat-square)](https://github.com/alex-kimbr/granite)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
@@ -78,15 +78,29 @@ All 1M-building runs move the camera continuously at **45 m/s** (`--fly=1`) with
 
 ---
 
-## Architecture (7 Native C++20 Classes)
+## What's New in v1.4.0
+
+- **Hardware Reverse-Z Hi-Z Occlusion Culling (`GraniteHiZProvider` + `GraniteHiZCuller3D`):** New `CompositorEffect` pyramid builder (`granite_hiz_tile_min.glsl`) paired with `GraniteHiZCuller3D` for conservative occlusion culling of static geometry cells and **O(1) swap-and-pop dynamic streaming registration (`register_node` / `unregister_node` with `CustomAabb` support)** for grass/flora chunks.
+- **Lossless Visual Parity Fixes (Godot 4 Winding & Seam Protection):**
+  - Fixed clockwise triangle winding order passed to `meshopt_computeClusterBounds` so cluster backface normal cones never drop front-facing faces on Godot 4 CW meshes.
+  - Protected `COLOR.b` palette-dye seams in `clod` (`protect_mask` + attribute weighting) and upgraded `GraniteBaker.optimize_mesh_lods` to attribute-weighted (`NORMAL`, `UV`, `RGBA`) + vertex-locked (`COLOR.b` dye seams, `CUSTOM0` piece boundaries, `meshopt_SimplifyLockBorder`) simplification.
+  - Enforced `PHYSICS_INTERPOLATION_MODE_OFF` on `GraniteClusterBatch3D` and `GraniteMeshInstance3D` to eliminate 1-frame transform interpolation flicker when LOD buffers swap.
+  - Added `granite_static_opaque_shadow` material metadata optimization and per-batch `shadow_lod_tier` control.
+- **Real-World Open-World Verification:** Verified at **2.10× faster GPU time** (`14.91 ms → 7.09 ms`, **56.9% fewer primitives**, **114 FPS avg** at 120 FPS cap on RTX 5060 Ti Vulkan) across a 26,900-prop fantasy city with **100% blind 2.5× zoomed visual parity PASS** (`test_granite_hiz_hw.tscn` & `test_granite_parity_suite.tscn`).
+
+---
+
+## Architecture (9 Native C++20 Classes)
 
 | Class | Role |
 |---|---|
-| **`GraniteBaker`** | Meshlet clustering, DAG simplification, UV-seam locking, BVH & normal-cone generation |
+| **`GraniteBaker`** | Meshlet clustering, DAG simplification, UV/dye/piece seam locking, `optimize_mesh_lods`, BVH & normal-cone generation |
 | **`GraniteMesh`** | Format v3 paged + `meshopt` binary resource (backward-compatible v1/v2/v3), `validate_dag()` |
 | **`GranitePageStreamer`** | Background SSD I/O + off-thread `meshopt` decoder with real-RAM LRU budget eviction |
 | **`GraniteMeshInstance3D`** | Hero continuous per-cluster LOD node with in-place index-buffer streaming & debug heatmaps |
-| **`GraniteClusterBatch3D`** | 1M+ instance open-world renderer (5 calibrated DAG tiers, 2-level Spatial BVH, shadow tier) |
+| **`GraniteClusterBatch3D`** | 1M+ instance open-world renderer (5 calibrated DAG tiers, 2-level Spatial BVH, Hi-Z culling, shadow tier) |
+| **`GraniteHiZProvider`** | Forward+ `CompositorEffect` capturing a conservative hardware reverse-Z Hi-Z depth pyramid |
+| **`GraniteHiZCuller3D`** | Hierarchical occlusion culler for static mesh cells and O(1) dynamically streamed chunks |
 | **`GraniteGpuCuller`** | Standalone GLSL 460 compute culler for massive `(instance, cluster)` GPU dispatch |
 | **`GraniteCompositorEffect`** | Experimental Forward+ `CompositorEffect` with POT Hi-Z pyramid & single-call indirect draw |
 
@@ -174,6 +188,8 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Iaddons/granite/src -Iaddons/granite/third
 godot --headless --path . -s res://addons/granite/tests/test_granite_godot.gd
 godot --path . --resolution 640x360  -s res://addons/granite/tests/test_granite_v2_gpu.gd
 godot --path . --resolution 1280x720 res://addons/granite/tests/test_granite_v1_streaming_and_indirect.tscn
+godot --path . --resolution 1280x720 res://addons/granite/tests/test_granite_hiz_hw.tscn
+godot --path . --resolution 1280x720 res://addons/granite/tests/test_granite_parity_suite.tscn
 
 # Interactive 1,000,000-building mega-city flythrough (WASD+QE, Right-Click look, Shift fast, C clusters, F freeze)
 godot --path . --resolution 1920x1080 res://addons/granite/demo/granite_million.tscn

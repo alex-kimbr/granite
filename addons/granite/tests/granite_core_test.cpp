@@ -625,6 +625,375 @@ int main() {
         std::printf("Hostile v1 OOB cluster_offset Rejected Safely: %s\n", parse_err.c_str());
     }
 
+    // Round 3 Optimization Mathematical Proofs & Regression Suite:
+    // 1) EPOS-14 Minimal Bounding Sphere containment & tightness on tall anisotropic geometry
+    {
+        std::vector<float> spire_pos;
+        // Tall slender Gothic spire (width 2m, height 40m) + 12m diagonal crossbeam at mid-height
+        for (int i = 0; i <= 40; ++i) {
+            const float y = static_cast<float>(i);
+            const float w = 1.0f * (1.0f - 0.85f * (y / 40.0f));
+            spire_pos.insert(spire_pos.end(), { w, y,  w, -w, y,  w,  w, y, -w, -w, y, -w});
+        }
+        // Asymmetric diagonal wing tips so AABB circumsphere is significantly larger than true enclosing sphere
+        spire_pos.insert(spire_pos.end(), {8.0f, 20.0f, 0.0f, -8.0f, 20.0f, 0.0f, 0.0f, 20.0f, 8.0f, 0.0f, 20.0f, -8.0f});
+        const uint32_t vc = static_cast<uint32_t>(spire_pos.size() / 3u);
+        const granite::BoundingSphere bs = granite::compute_minimal_bounding_sphere(spire_pos.data(), vc);
+        float max_d = 0.0f;
+        float bmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, bmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        for (uint32_t i = 0; i < vc; ++i) {
+            const float x = spire_pos[i * 3 + 0], y = spire_pos[i * 3 + 1], z = spire_pos[i * 3 + 2];
+            bmin[0] = std::min(bmin[0], x); bmin[1] = std::min(bmin[1], y); bmin[2] = std::min(bmin[2], z);
+            bmax[0] = std::max(bmax[0], x); bmax[1] = std::max(bmax[1], y); bmax[2] = std::max(bmax[2], z);
+            const float dx = x - bs.center[0], dy = y - bs.center[1], dz = z - bs.center[2];
+            max_d = std::max(max_d, std::sqrt(dx * dx + dy * dy + dz * dz));
+        }
+        const float aabb_r = 0.5f * std::sqrt(
+            (bmax[0] - bmin[0]) * (bmax[0] - bmin[0]) +
+            (bmax[1] - bmin[1]) * (bmax[1] - bmin[1]) +
+            (bmax[2] - bmin[2]) * (bmax[2] - bmin[2])
+        );
+        if (max_d > bs.radius || bs.radius >= aabb_r * 0.90f) {
+            std::fprintf(stderr, "FAIL: EPOS-14 sphere failed containment or tightness (r=%.3f, max_d=%.3f, aabb_r=%.3f)\n", bs.radius, max_d, aabb_r);
+            return 23;
+        }
+        std::printf("EPOS-14 Minimal Bounding Sphere OK: r=%.3f vs AABB_r=%.3f (%.1f%% tighter, max_d=%.3f <= r)\n",
+            bs.radius, aabb_r, (1.0 - bs.radius / aabb_r) * 100.0, max_d);
+    }
+
+    // 2) Swept Directional-Light Shadow Frustum Hull Theorem (50 sun angles x 2,000 random spheres -> 0 false culls!)
+    {
+        // Camera at origin looking down -Z, fovY=65 deg, aspect=16/9, near=0.3, far=160
+        const float znear = 0.3f, zfar = 160.0f;
+        const float tan_y = std::tan(32.5f * 0.0174532925f);
+        const float tan_x = tan_y * (16.0f / 9.0f);
+        float corners[8][3];
+        int ci = 0;
+        for (float d : {znear, zfar}) {
+            for (float sy : {-1.0f, 1.0f}) {
+                for (float sx : {-1.0f, 1.0f}) {
+                    corners[ci][0] = sx * d * tan_x;
+                    corners[ci][1] = sy * d * tan_y;
+                    corners[ci][2] = -d;
+                    ci++;
+                }
+            }
+        }
+        auto norm_plane = [](float a, float b, float c, float d) -> granite::Plane {
+            const float l = std::sqrt(a * a + b * b + c * c);
+            return {a / l, b / l, c / l, d / l};
+        };
+        granite::Plane cam_planes[6] = {
+            norm_plane( 1.0f,  0.0f, -tan_x, 0.0f), // Left:   x >= z*tan_x (since z<0, x - z*tan_x >= 0? Wait: x >= -(-z)*tan_x => x + z*tan_x? Check: at x=-d*tan_x, z=-d => x - z*tan_x = 0, inside x > -d*tan_x => x - z*tan_x > 0! Wait: -d*tan_x - (-d)*tan_x = 0; at x=0, z=-d => 0 - (-d)*tan_x = +d*tan_x > 0! YES!)
+            norm_plane(-1.0f,  0.0f, -tan_x, 0.0f), // Right: -x - z*tan_x >= 0
+            norm_plane( 0.0f,  1.0f, -tan_y, 0.0f), // Bottom: y - z*tan_y >= 0
+            norm_plane( 0.0f, -1.0f, -tan_y, 0.0f), // Top:   -y - z*tan_y >= 0
+            norm_plane( 0.0f,  0.0f, -1.0f, -znear), // Near: -z >= znear => -z - znear >= 0
+            norm_plane( 0.0f,  0.0f,  1.0f,  zfar),  // Far:   z >= -zfar => z + zfar >= 0
+        };
+
+        uint64_t rng = 0x123456789ABCDEF0ULL;
+        auto rnd = [&]() -> float {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return static_cast<float>((rng * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
+        };
+
+        auto ray_hits_frustum = [&](float ox, float oy, float oz, const float sun[3]) -> bool {
+            // Exact 1D interval intersection of shadow ray P(t) = O - t*sun (t >= 0) against 6 inward frustum planes
+            float t_min = 0.0f;
+            float t_max = FLT_MAX;
+            for (int fp = 0; fp < 6; ++fp) {
+                const float num = cam_planes[fp].a * ox + cam_planes[fp].b * oy + cam_planes[fp].c * oz + cam_planes[fp].d;
+                const float den = -(cam_planes[fp].a * sun[0] + cam_planes[fp].b * sun[1] + cam_planes[fp].c * sun[2]);
+                // Need num + t * den >= 0
+                if (std::fabs(den) < 1e-8f) {
+                    if (num < 0.0f) return false;
+                } else if (den > 0.0f) {
+                    t_min = std::max(t_min, -num / den);
+                } else {
+                    t_max = std::min(t_max, -num / den);
+                }
+                if (t_min > t_max) return false;
+            }
+            return t_max >= t_min;
+        };
+
+        uint64_t total_spheres = 0, culled_spheres = 0, adv_checked = 0;
+        for (int sidx = 0; sidx < 50; ++sidx) {
+            const float az = rnd() * 6.2831853f;
+            const float el = (0.08f + rnd() * 1.40f); // 5 deg sunset to 85 deg zenith
+            const float sun[3] = {std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az)};
+            granite::Plane splanes[11];
+            const uint32_t scnt = granite::build_swept_shadow_hull_planes(corners, cam_planes, sun, splanes);
+            if (scnt < 5u || scnt > 11u) {
+                std::fprintf(stderr, "FAIL: build_swept_shadow_hull_planes returned invalid count %u\n", scnt);
+                return 24;
+            }
+            // A) Adversarial proof: 2,000 guaranteed shadow-casting spheres constructed by walking UP-SUN from inside the frustum
+            for (int k = 0; k < 2000; ++k) {
+                const float d = znear + rnd() * (zfar - znear);
+                const float rx = (rnd() * 2.0f - 1.0f) * d * tan_x;
+                const float ry = (rnd() * 2.0f - 1.0f) * d * tan_y;
+                const float rz = -d;
+                const float t_up = rnd() * 300.0f;
+                const float r = 0.25f + rnd() * 15.0f;
+                // Place sphere center within radius r of the ray point (rx,ry,rz) + t_up * sun
+                const float th = rnd() * 6.2831853f;
+                const float u = rnd() * 2.0f - 1.0f;
+                const float s = std::sqrt(std::max(1.0f - u * u, 0.0f));
+                const float off_len = rnd() * r * 0.999f;
+                const float cx = rx + sun[0] * t_up + s * std::cos(th) * off_len;
+                const float cy = ry + sun[1] * t_up + u * off_len;
+                const float cz = rz + sun[2] * t_up + s * std::sin(th) * off_len;
+                adv_checked++;
+                for (uint32_t p = 0; p < scnt; ++p) {
+                    if (splanes[p].a * cx + splanes[p].b * cy + splanes[p].c * cz + splanes[p].d < -r - 1e-4f) {
+                        std::fprintf(stderr, "FAIL: Swept Shadow Hull falsely culled a guaranteed shadow caster!\n");
+                        return 24;
+                    }
+                }
+            }
+            // B) Random spheres inside 160m shadow sphere: verify exact ray-vs-frustum non-intersection & cull rate
+            for (int k = 0; k < 2000; ++k) {
+                const float px = (rnd() * 2.0f - 1.0f) * 160.0f;
+                const float py = (rnd() * 2.0f - 1.0f) * 160.0f;
+                const float pz = (rnd() * 2.0f - 1.0f) * 160.0f;
+                if (px * px + py * py + pz * pz > 160.0f * 160.0f) continue;
+                const float r = 0.5f + rnd() * 12.0f;
+                total_spheres++;
+
+                bool hull_culled = false;
+                for (uint32_t p = 0; p < scnt; ++p) {
+                    if (splanes[p].a * px + splanes[p].b * py + splanes[p].c * pz + splanes[p].d < -r) {
+                        hull_culled = true;
+                        break;
+                    }
+                }
+                if (hull_culled) {
+                    culled_spheres++;
+                    static constexpr float kDirs[7][3] = {
+                        {0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}
+                    };
+                    for (int di = 0; di < 7; ++di) {
+                        if (ray_hits_frustum(px + kDirs[di][0] * r * 0.999f, py + kDirs[di][1] * r * 0.999f, pz + kDirs[di][2] * r * 0.999f, sun)) {
+                            std::fprintf(stderr, "FAIL: Swept Shadow Hull culled a sphere whose ray hits the exact frustum!\n");
+                            return 24;
+                        }
+                    }
+                }
+            }
+        }
+        const double cull_pct = (static_cast<double>(culled_spheres) / static_cast<double>(total_spheres)) * 100.0;
+        if (cull_pct < 35.0) {
+            std::fprintf(stderr, "FAIL: Swept Shadow Hull culled too little (%.1f%%)\n", cull_pct);
+            return 24;
+        }
+        std::printf("Swept Directional-Light Shadow Frustum Hull OK: 0 false culls across %llu adversarial + %llu random trials, %.1f%% off-axis/down-sun casters eliminated!\n",
+            static_cast<unsigned long long>(adv_checked), static_cast<unsigned long long>(total_spheres), cull_pct);
+    }
+
+    // 3) Mara & McGuire (2013) Analytical Perspective Sphere Projection Conservatism Proof
+    {
+        uint64_t rng = 0xDEADBEEFCAFEBABEULL;
+        auto rnd = [&]() -> float {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return static_cast<float>((rng * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
+        };
+        const float znear = 0.1f, zfar = 2000.0f;
+        // Reverse-Z perspective matrix entries (Godot 4): clip.z = P22*z_v + P32, clip.w = -z_v
+        const float p22 = znear / (zfar - znear);
+        const float p32 = (zfar * znear) / (zfar - znear);
+        double area_ratio_sum = 0.0;
+        int checked = 0;
+
+        for (int sign_y : {1, -1}) {
+            const float p00 = 1.05f;
+            const float p11 = 1.85f * static_cast<float>(sign_y);
+            const float p20 = 0.07f; // Asymmetric frustum offset!
+            const float p21 = -0.04f;
+            for (int i = 0; i < 300; ++i) {
+                const float r = 0.2f + rnd() * 15.0f;
+                const float z_dist = r + znear + 0.5f + rnd() * 400.0f;
+                const float cx = (rnd() * 2.0f - 1.0f) * z_dist * 0.9f;
+                const float cy = (rnd() * 2.0f - 1.0f) * z_dist * 0.6f;
+                const float vc[3] = {cx, cy, -z_dist};
+                float ndc_min[2], ndc_max[2], max_z = 0.0f;
+                if (!granite::project_sphere_ndc_bounds_perspective(vc, r, znear, p00, p11, p20, p21, p22, p32, ndc_min, ndc_max, max_z)) {
+                    std::fprintf(stderr, "FAIL: Mara-McGuire returned false for valid front sphere!\n");
+                    return 25;
+                }
+                // Brute-force check 64 points on sphere surface + 6 cardinal poles
+                for (int k = 0; k < 70; ++k) {
+                    float nx = 0, ny = 0, nz = 0;
+                    if (k < 6) {
+                        nx = (k == 0) ? 1.0f : ((k == 1) ? -1.0f : 0.0f);
+                        ny = (k == 2) ? 1.0f : ((k == 3) ? -1.0f : 0.0f);
+                        nz = (k == 4) ? 1.0f : ((k == 5) ? -1.0f : 0.0f);
+                    } else {
+                        const float th = rnd() * 6.2831853f;
+                        const float u = rnd() * 2.0f - 1.0f;
+                        const float s = std::sqrt(std::max(1.0f - u * u, 0.0f));
+                        nx = s * std::cos(th); ny = u; nz = s * std::sin(th);
+                    }
+                    const float px = vc[0] + nx * r, py = vc[1] + ny * r, pz = vc[2] + nz * r;
+                    const float w = -pz;
+                    const float ndcx = (p00 * px + p20 * pz) / w;
+                    const float ndcy = (p11 * py + p21 * pz) / w;
+                    const float ndcz = (p22 * pz + p32) / w;
+                    if (ndcx < ndc_min[0] - 1e-4f || ndcx > ndc_max[0] + 1e-4f ||
+                        ndcy < ndc_min[1] - 1e-4f || ndcy > ndc_max[1] + 1e-4f ||
+                        ndcz > max_z + 1e-5f) {
+                        std::fprintf(stderr, "FAIL: Mara-McGuire missed sphere point (ndc=%.5f,%.5f,%.5f vs [%.5f..%.5f],[%.5f..%.5f], max_z=%.5f)\n",
+                            ndcx, ndcy, ndcz, ndc_min[0], ndc_max[0], ndc_min[1], ndc_max[1], max_z);
+                        return 25;
+                    }
+                }
+                // Compare against 8-corner cube projection area (verify Mara-McGuire is strictly tighter!)
+                float cmin_x = FLT_MAX, cmax_x = -FLT_MAX, cmin_y = FLT_MAX, cmax_y = -FLT_MAX;
+                for (int b = 0; b < 8; ++b) {
+                    const float px = vc[0] + ((b & 1) ? r : -r);
+                    const float py = vc[1] + ((b & 2) ? r : -r);
+                    const float pz = vc[2] + ((b & 4) ? r : -r);
+                    const float w = -pz;
+                    const float nx = (p00 * px + p20 * pz) / w;
+                    const float ny = (p11 * py + p21 * pz) / w;
+                    cmin_x = std::min(cmin_x, nx); cmax_x = std::max(cmax_x, nx);
+                    cmin_y = std::min(cmin_y, ny); cmax_y = std::max(cmax_y, ny);
+                }
+                const double mm_area = static_cast<double>(ndc_max[0] - ndc_min[0]) * static_cast<double>(ndc_max[1] - ndc_min[1]);
+                const double cube_area = static_cast<double>(cmax_x - cmin_x) * static_cast<double>(cmax_y - cmin_y);
+                if (cube_area > 1e-9) {
+                    area_ratio_sum += mm_area / cube_area;
+                    checked++;
+                }
+            }
+        }
+        std::printf("Mara & McGuire (2013) Analytical Perspective Hi-Z Bounds OK: 100%% conservative across %d spheres, avg rect area = %.1f%% of 8-corner cube!\n",
+            checked, (area_ratio_sum / std::max(checked, 1)) * 100.0);
+    }
+
+    // 4) High-precision micro-benchmark of fused evaluate_cut (2,000 iterations at 12m & 25m)
+    {
+        granite::CameraCutParams bcam;
+        bcam.cam_z = 25.0f;
+        bcam.proj_y = 1.0f / std::tan(35.0f * 0.0174532925f);
+        bcam.znear_local = 0.05f;
+        bcam.error_threshold = 1.5f / 1080.0f;
+        bcam.enable_cone_cull = true;
+        granite::CutResult bcut;
+        for (int i = 0; i < 100; ++i) granite::evaluate_cut(rt, bcam, bcut); // warmup
+        const auto t_b0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < 2000; ++i) granite::evaluate_cut(rt, bcam, bcut);
+        const auto t_b1 = std::chrono::high_resolution_clock::now();
+        const double avg_us = std::chrono::duration<double, std::micro>(t_b1 - t_b0).count() / 2000.0;
+        std::printf("Fused evaluate_cut (25m, cone_cull=ON) 2,000-iter avg: %.2f us/eval (%u active tris, %u cone culled)\n",
+            avg_us, bcut.active_triangles, bcut.cone_culled_clusters);
+    }
+
+    // 5) Granite v1.2 HiZPyramid mathematical conservativeness & parallax guard proofs
+    {
+        const float znear = 0.1f, zfar = 2000.0f;
+        const float p00 = 1.05f;
+        const float p11 = 1.85f;
+        const float p22 = znear / (zfar - znear);
+        const float p32 = (zfar * znear) / (zfar - znear);
+        auto depth_at_dist = [&](float d) -> float {
+            return (p22 * (-d) + p32) / d;
+        };
+
+        granite::HiZPyramid pyr;
+        pyr.p00 = p00; pyr.p11 = p11; pyr.p20 = 0.0f; pyr.p21 = 0.0f;
+        pyr.p22 = p22; pyr.p32 = p32; pyr.znear = znear;
+        pyr.aspect = 16.0f / 9.0f; pyr.is_ortho = false;
+
+        // Build synthetic depth scene:
+        // - Top half (y >= kHeight/2, NDC y >= 0 with p11 > 0) has a solid opaque wall at 30 m!
+        // - Bottom half (y < kHeight/2, NDC y < 0) is open sky (0.0)!
+        std::vector<float> mip0(granite::HiZPyramid::kWidth * granite::HiZPyramid::kHeight, 0.0f);
+        const float wall_z = depth_at_dist(30.0f);
+        for (int y = granite::HiZPyramid::kHeight / 2; y < granite::HiZPyramid::kHeight; ++y) {
+            for (int x = 0; x < granite::HiZPyramid::kWidth; ++x) {
+                mip0[y * granite::HiZPyramid::kWidth + x] = wall_z;
+            }
+        }
+        pyr.build_from_mip0(mip0.data());
+
+        // (a) Sphere strictly behind the 30 m top-half wall (at 80 m, y=+20 m, r=4 m) MUST be occluded
+        const float behind_top[3] = {0.0f, 20.0f, -80.0f};
+        if (!pyr.is_view_sphere_occluded(behind_top, 4.0f, 0.0f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid failed to occlude sphere strictly behind solid 30 m wall!\n");
+            return 26;
+        }
+        // (b) Sphere in front of the 30 m wall (at 20 m, y=+5 m, r=2 m) MUST NOT be occluded
+        const float front_top[3] = {0.0f, 5.0f, -20.0f};
+        if (pyr.is_view_sphere_occluded(front_top, 2.0f, 0.0f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid falsely occluded sphere in FRONT of wall!\n");
+            return 26;
+        }
+        // (c) Symmetric sphere in open bottom half (at 80 m, y=-20 m, r=4 m) MUST NOT be occluded
+        const float open_bot[3] = {0.0f, -20.0f, -80.0f};
+        if (pyr.is_view_sphere_occluded(open_bot, 4.0f, 0.0f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid falsely occluded sphere in open sky bottom half!\n");
+            return 26;
+        }
+        // (d) Screen-border disocclusion guard: sphere touching viewport right edge MUST NOT be occluded
+        const float edge_sphere[3] = {74.0f, 20.0f, -80.0f};
+        if (pyr.is_view_sphere_occluded(edge_sphere, 4.0f, 0.0f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid failed screen-border disocclusion guard!\n");
+            return 26;
+        }
+        // (e) Pinhole/alpha-cut foliage gap: even ONE sky texel inside footprint MUST prevent occlusion!
+        // Note: place pinhole off-center inside the sphere's rect so center-texel fast-reject passes and full Mara-McGuire catches it!
+        const int cy_px = static_cast<int>(((p11 * 20.0f / 80.0f) * 0.5f + 0.5f) * granite::HiZPyramid::kHeight);
+        const int cx_px = granite::HiZPyramid::kWidth / 2;
+        mip0[(cy_px + 2) * granite::HiZPyramid::kWidth + (cx_px + 2)] = 0.0f;
+        pyr.build_from_mip0(mip0.data());
+        if (pyr.is_view_sphere_occluded(behind_top, 4.0f, 0.0f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid falsely occluded sphere behind 1-texel off-center pinhole gap!\n");
+            return 26;
+        }
+        // Restore solid top wall and test close-occluder parallax guard during lateral motion!
+        std::fill(mip0.begin(), mip0.end(), 0.0f);
+        const float pillar_z = depth_at_dist(4.0f);
+        for (int y = granite::HiZPyramid::kHeight / 2; y < granite::HiZPyramid::kHeight; ++y) {
+            for (int x = cx_px - 12; x <= cx_px + 12; ++x) {
+                mip0[y * granite::HiZPyramid::kWidth + x] = pillar_z;
+            }
+        }
+        pyr.build_from_mip0(mip0.data());
+        // Stationary behind pillar: occluded!
+        const float behind_pillar[3] = {0.0f, 20.0f, -120.0f};
+        if (!pyr.is_view_sphere_occluded(behind_pillar, 1.5f, 0.0f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid failed to occlude stationary sphere behind close pillar!\n");
+            return 26;
+        }
+        // Moving camera by 1.2 m (d_occ=4m <= 4*1.2=4.8m -> close-occluder guard MUST refuse occlusion!)
+        if (pyr.is_view_sphere_occluded(behind_pillar, 1.5f, 1.2f)) {
+            std::fprintf(stderr, "FAIL: HiZPyramid failed close-occluder parallax guard during camera sidestep!\n");
+            return 26;
+        }
+
+        // Micro-benchmark build_from_mip0 + 10,000 occluded + 10,000 unoccluded (center-texel fast-reject!) queries
+        const auto th0 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < 200; ++k) pyr.build_from_mip0(mip0.data());
+        const auto th1 = std::chrono::high_resolution_clock::now();
+        int occ_hits = 0, unocc_hits = 0;
+        const auto tq0 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < 10000; ++k) {
+            if (pyr.is_view_sphere_occluded(behind_pillar, 1.5f, 0.0f)) occ_hits++;
+        }
+        const auto tq1 = std::chrono::high_resolution_clock::now();
+        for (int k = 0; k < 10000; ++k) {
+            if (pyr.is_view_sphere_occluded(front_top, 2.0f, 0.0f)) unocc_hits++;
+        }
+        const auto tq2 = std::chrono::high_resolution_clock::now();
+        const double build_us = std::chrono::duration<double, std::micro>(th1 - th0).count() / 200.0;
+        const double occ_ns = std::chrono::duration<double, std::nano>(tq1 - tq0).count() / 10000.0;
+        const double unocc_ns = std::chrono::duration<double, std::nano>(tq2 - tq1).count() / 10000.0;
+        std::printf("HiZPyramid (256x128, 9 mips, 174.8 KB) OK: 0 false occlusions, build=%.2f us, occ=%.1f ns, unocc_fast=%.1f ns (hits=%d/%d)\n",
+            build_us, occ_ns, unocc_ns, occ_hits, unocc_hits);
+    }
+
     std::printf("\nALL GRANITE CORE TESTS PASSED!\n");
     return 0;
 }

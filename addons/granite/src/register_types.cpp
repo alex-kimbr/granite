@@ -4,6 +4,8 @@
 #include "granite_batch.h"
 #include "granite_compositor.h"
 #include "granite_gpu_culler.h"
+#include "granite_hiz_culler.h"
+#include "granite_hiz_provider.h"
 #include "granite_instance.h"
 #include "granite_mesh.h"
 #include "granite_streamer.h"
@@ -25,6 +27,8 @@ void initialize_granite_module(ModuleInitializationLevel p_level) {
     GDREGISTER_CLASS(GraniteGpuCuller);
     GDREGISTER_CLASS(GranitePageStreamer);
     GDREGISTER_CLASS(GraniteCompositorEffect);
+    GDREGISTER_CLASS(GraniteHiZProvider);
+    GDREGISTER_CLASS(GraniteHiZCuller3D);
 }
 
 void uninitialize_granite_module(ModuleInitializationLevel p_level) {
@@ -33,6 +37,7 @@ void uninitialize_granite_module(ModuleInitializationLevel p_level) {
     }
     GranitePageStreamer::shutdown_all_active();
     GraniteCompositorEffect::clear_pending_rd_frees_on_shutdown();
+    GraniteHiZProvider::clear_pending_rd_frees_on_shutdown();
 }
 
 } // namespace godot

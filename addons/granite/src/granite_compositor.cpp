@@ -41,6 +41,9 @@ std::vector<std::shared_ptr<void>> g_pending_frees_storage; // Type-erased handl
 
 struct alignas(16) IndirectCullUbo {
     float view_proj[16];      // Column-major mat4
+    float view_mat[16];       // Column-major mat4 (for Mara & McGuire analytical Hi-Z sphere bounds)
+    float proj_params[4];     // P00, P11, P22, P32
+    float proj_offs[4];       // P20, P21, 0, 0
     float cam_x, cam_y, cam_z, proj_half;
     float error_threshold, znear_world, ortho_half_height, is_ortho;
     uint32_t cluster_count;
@@ -53,7 +56,7 @@ struct alignas(16) IndirectCullUbo {
     uint32_t _hiz_pad;
     float frustum_planes[6][4];
 };
-static_assert(sizeof(IndirectCullUbo) == 224, "IndirectCullUbo must match std140 layout");
+static_assert(sizeof(IndirectCullUbo) == 320, "IndirectCullUbo must match std140 layout");
 
 struct alignas(16) IndirectDrawUbo {
     float view_proj[16];
@@ -1057,6 +1060,15 @@ void GraniteCompositorEffect::_render_callback(int32_t p_effect_callback_type, R
 
     IndirectCullUbo cull_u = {};
     write_projection_col_major(view_proj, cull_u.view_proj);
+    write_projection_col_major(view_mat, cull_u.view_mat);
+    cull_u.proj_params[0] = cam_proj.columns[0].x;
+    cull_u.proj_params[1] = cam_proj.columns[1].y;
+    cull_u.proj_params[2] = cam_proj.columns[2].z;
+    cull_u.proj_params[3] = cam_proj.columns[3].z;
+    cull_u.proj_offs[0] = cam_proj.columns[2].x;
+    cull_u.proj_offs[1] = cam_proj.columns[2].y;
+    cull_u.proj_offs[2] = 0.0f;
+    cull_u.proj_offs[3] = 0.0f;
     cull_u.cam_x = cam_xf.origin.x;
     cull_u.cam_y = cam_xf.origin.y;
     cull_u.cam_z = cam_xf.origin.z;

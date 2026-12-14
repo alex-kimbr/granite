@@ -43,6 +43,9 @@ var _pixel_error := 2.0
 var _tri_budget := 0
 var _draw_dist := 1800.0
 var _shadows_on := true
+var _hiz_on := true
+var _street_mode := false
+var _hiz_provider: CompositorEffect = null
 var _fly_mode := false
 var _max_fps := 120
 var _cluster_colors := false
@@ -76,6 +79,10 @@ func _ready() -> void:
 			_draw_dist = float(arg.substr(11))
 		elif arg.begins_with("--shadows="):
 			_shadows_on = int(arg.substr(10)) != 0
+		elif arg.begins_with("--hiz="):
+			_hiz_on = int(arg.substr(6)) != 0
+		elif arg.begins_with("--street="):
+			_street_mode = int(arg.substr(9)) != 0
 		elif arg.begins_with("--fly="):
 			_fly_mode = int(arg.substr(6)) != 0
 		elif arg.begins_with("--maxfps="):
@@ -192,6 +199,13 @@ func _setup_env() -> void:
 
 	var we := WorldEnvironment.new()
 	we.environment = env
+	if _hiz_on and ClassDB.class_exists("GraniteHiZProvider"):
+		_hiz_provider = ClassDB.instantiate("GraniteHiZProvider") as CompositorEffect
+		if _hiz_provider != null:
+			var comp := Compositor.new()
+			var fx: Array[CompositorEffect] = [_hiz_provider]
+			comp.compositor_effects = fx
+			we.compositor = comp
 	add_child(we)
 
 	_sun = DirectionalLight3D.new()
@@ -257,6 +271,7 @@ func _add_batch(asset_name: String, rows: int, cols: int, spacing: float, base_s
 	b.cast_shadows = _shadows_on
 	b.extra_cull_margin = 0.0
 	b.frustum_culling = true
+	b.hiz_occlusion_culling = _hiz_on
 	add_child(b)
 	b.generate_city_grid(rows, cols, spacing, base_scale, seed_val)
 	_batches.append(b)
@@ -297,6 +312,7 @@ func _collect_totals() -> Dictionary:
 	var total_inst := 0
 	var vis_inst := 0
 	var shadow_inst := 0
+	var hiz_culled := 0
 	var tested_inst := 0
 	var tested_micro := 0
 	var macro_cells := 0
@@ -316,6 +332,7 @@ func _collect_totals() -> Dictionary:
 		total_inst += int(st["total_instances"])
 		vis_inst += int(st["visible_instances"])
 		shadow_inst += int(st.get("shadow_instances", 0))
+		hiz_culled += int(st.get("hiz_culled_instances", 0))
 		tested_inst += int(st["tested_instances"])
 		tested_micro += int(st["tested_micro_cells"])
 		macro_cells += int(st["macro_cells"])
@@ -334,6 +351,7 @@ func _collect_totals() -> Dictionary:
 		"total_instances": total_inst,
 		"visible_instances": vis_inst,
 		"shadow_instances": shadow_inst,
+		"hiz_culled": hiz_culled,
 		"tested_instances": tested_inst,
 		"tested_micro_cells": tested_micro,
 		"macro_cells": macro_cells,
@@ -390,6 +408,7 @@ func _apply_modes() -> void:
 		b.pixel_error_threshold = _pixel_error
 		b.debug_cluster_colors = _cluster_colors
 		b.freeze_lod = _frozen
+		b.hiz_occlusion_culling = _hiz_on
 
 
 func _input(event: InputEvent) -> void:
@@ -404,6 +423,11 @@ func _input(event: InputEvent) -> void:
 				_apply_modes()
 			KEY_F:
 				_frozen = not _frozen
+				_apply_modes()
+			KEY_H:
+				_hiz_on = not _hiz_on
+				if _hiz_provider != null:
+					_hiz_provider.set("hiz_enabled", _hiz_on)
 				_apply_modes()
 			KEY_EQUAL, KEY_KP_ADD:
 				_pixel_error = clamp(_pixel_error * 1.4, 0.5, 16.0)
@@ -447,20 +471,21 @@ func _update_hud() -> void:
 	var rs_draws := int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
 	var rs_prims := int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME))
 	_hud.text = (
-		"GRANITE v1.0 — 1,000,000 HIGH-QUALITY PBR BUILDINGS (%s)\n" +
+		"GRANITE v1.2 — 1,000,000 HIGH-QUALITY PBR BUILDINGS (%s)\n" +
 		"FPS: %.1f (%.2f ms) | GPU: %.2f ms | CPU Render: %.2f ms | Granite BVH: %.0f us\n" +
-		"Visible: %d / %d (Shadows: %d) | RS Draw Calls: %d | RS Primitives: %.2fM\n" +
+		"Visible: %d / %d (Shadows: %d, Hi-Z Culled: %d) | RS Draw Calls: %d | RS Primitives: %.2fM\n" +
 		"Raw: %.2f BILLION tris -> Active: %.2fM tris (%.4f%% saved)\n" +
-		"Tiers: %s | Mode: %s | Error: %.2f px | Shadows: %s"
+		"Tiers: %s | Mode: %s | Error: %.2f px | Shadows: %s | Hi-Z: %s"
 	) % [
 		_mode.to_upper(),
 		tm["fps"], tm["frame_ms"], tm["gpu_ms"], tm["cpu_ms"], float(st["eval_us"]),
-		st["visible_instances"], st["total_instances"], st["shadow_instances"], rs_draws, float(rs_prims) / 1_000_000.0,
+		st["visible_instances"], st["total_instances"], st["shadow_instances"], st["hiz_culled"], rs_draws, float(rs_prims) / 1_000_000.0,
 		raw_b, act_m, float(st["reduction_pct"]),
 		str(st["tier_sums"]),
 		"CLUSTER COLORS" if _cluster_colors else "PBR SHADED",
 		_pixel_error,
 		"ON" if _shadows_on else "OFF",
+		"ON" if _hiz_on else "OFF",
 	]
 
 
@@ -475,7 +500,10 @@ func _run_shots() -> void:
 
 	match _shot_stage:
 		1:
-			_cam.look_at_from_position(Vector3(0.0, 56.0, 0.0), Vector3(0.0, 10.0, -320.0), Vector3.UP)
+			if _street_mode:
+				_cam.look_at_from_position(Vector3(11.0, 5.5, 11.0), Vector3(11.0, 5.5, -320.0), Vector3.UP)
+			else:
+				_cam.look_at_from_position(Vector3(0.0, 56.0, 0.0), Vector3(0.0, 10.0, -320.0), Vector3.UP)
 			_cluster_colors = false
 			_apply_modes()
 			_reset_samples()
@@ -490,7 +518,10 @@ func _run_shots() -> void:
 			_shot_wait = 60
 		3:
 			save_shot.call("02_million_hq_%s_clusters.png" % _mode)
-			_cam.look_at_from_position(Vector3(120.0, 200.0, 120.0), Vector3(-280.0, 0.0, -680.0), Vector3.UP)
+			if _street_mode:
+				_cam.look_at_from_position(Vector3(-11.0, 7.5, -33.0), Vector3(220.0, 6.0, -420.0), Vector3.UP)
+			else:
+				_cam.look_at_from_position(Vector3(120.0, 200.0, 120.0), Vector3(-280.0, 0.0, -680.0), Vector3.UP)
 			_cluster_colors = false
 			_apply_modes()
 			_reset_samples()

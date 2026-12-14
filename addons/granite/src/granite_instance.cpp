@@ -1,4 +1,5 @@
 #include "granite_instance.h"
+#include "granite_hiz_provider.h"
 
 #include <godot_cpp/classes/editor_interface.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -50,6 +51,10 @@ void GraniteMeshInstance3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_backface_cone_culling", "enabled"), &GraniteMeshInstance3D::set_backface_cone_culling);
     ClassDB::bind_method(D_METHOD("get_backface_cone_culling"), &GraniteMeshInstance3D::get_backface_cone_culling);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "backface_cone_culling"), "set_backface_cone_culling", "get_backface_cone_culling");
+
+    ClassDB::bind_method(D_METHOD("set_hiz_occlusion_culling", "enabled"), &GraniteMeshInstance3D::set_hiz_occlusion_culling);
+    ClassDB::bind_method(D_METHOD("get_hiz_occlusion_culling"), &GraniteMeshInstance3D::get_hiz_occlusion_culling);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "hiz_occlusion_culling"), "set_hiz_occlusion_culling", "get_hiz_occlusion_culling");
 
     ClassDB::bind_method(D_METHOD("set_freeze_lod", "frozen"), &GraniteMeshInstance3D::set_freeze_lod);
     ClassDB::bind_method(D_METHOD("get_freeze_lod"), &GraniteMeshInstance3D::get_freeze_lod);
@@ -241,6 +246,7 @@ void GraniteMeshInstance3D::_ensure_visual() {
     if (!_visual) {
         _visual = memnew(MeshInstance3D);
         _visual->set_name("_GraniteVisual");
+        _visual->set_physics_interpolation_mode(Node::PHYSICS_INTERPOLATION_MODE_OFF);
         _visual->set_extra_cull_margin(_extra_cull_margin);
         if (_material_override.is_valid()) {
             _visual->set_material_override(_material_override);
@@ -256,23 +262,28 @@ void GraniteMeshInstance3D::_update_shadow_setup() {
     // When cast_shadows is ON and camera-specific culling (frustum or backface cone) is active,
     // use a lightweight unculled SHADOWS_ONLY proxy mesh from the DAG so buildings behind/beside
     // the camera and backlit walls ALWAYS cast complete, hole-free shadows!
-    const bool need_shadow_proxy = _cast_shadows && (_frustum_culling || _backface_cone_culling) && _granite_mesh.is_valid();
+    const bool need_shadow_proxy = _cast_shadows && (_frustum_culling || _backface_cone_culling || _hiz_occlusion_culling) && _granite_mesh.is_valid();
     if (need_shadow_proxy) {
         _visual->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
         if (!_shadow_visual) {
             _shadow_visual = memnew(MeshInstance3D);
             _shadow_visual->set_name("_GraniteShadowProxy");
+            _shadow_visual->set_physics_interpolation_mode(Node::PHYSICS_INTERPOLATION_MODE_OFF);
             _shadow_visual->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY);
             _shadow_visual->set_extra_cull_margin(_extra_cull_margin);
             add_child(_shadow_visual, false, Node::INTERNAL_MODE_BACK);
         }
+        const bool use_merged_shadow = _granite_mesh->can_use_merged_opaque_shadow(_material_override);
         if (_shadow_mesh.is_null() && !_granite_mesh->get_surfaces_native().empty()) {
-            const float radius = std::max(_granite_mesh->get_aabb().size.length() * 0.5f, 1.0f);
-            _shadow_mesh = _granite_mesh->build_lod_tier_mesh(radius * 0.008f, false);
+            // Single hero landmarks cast 1-draw-call merged LOD0 shadows so fine belfry louvres & recesses never leak light!
+            const float shadow_err = 0.0f;
+            _shadow_mesh = use_merged_shadow
+                ? _granite_mesh->build_merged_shadow_mesh_ex(shadow_err, nullptr)
+                : _granite_mesh->build_lod_tier_mesh(shadow_err, false);
             _shadow_residency_gen = _granite_mesh->get_residency_generation();
         }
         _shadow_visual->set_mesh(_shadow_mesh);
-        _shadow_visual->set_material_override(_material_override);
+        _shadow_visual->set_material_override(use_merged_shadow ? Ref<Material>() : _material_override);
         _shadow_visual->set_visible(true);
     } else {
         _visual->set_cast_shadows_setting(_cast_shadows
@@ -304,14 +315,8 @@ void GraniteMeshInstance3D::_on_materials_changed() {
         }
     }
     if (_shadow_mesh.is_valid()) {
-        if (_shadow_mesh->get_surface_count() == _granite_mesh->get_surface_count()) {
-            for (int32_t si = 0; si < _shadow_mesh->get_surface_count(); ++si) {
-                _shadow_mesh->surface_set_material(si, _granite_mesh->get_surface_material(si));
-            }
-        } else {
-            _shadow_mesh.unref();
-            _update_shadow_setup();
-        }
+        _shadow_mesh.unref();
+        _update_shadow_setup();
     }
 }
 
@@ -632,7 +637,13 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
         return;
     }
     const Transform3D inv_xf = world_xf.affine_inverse();
-    const Vector3 cam_world = p_cam->is_inside_tree() ? p_cam->get_global_position() : p_cam->get_position();
+    Transform3D cam_xf = p_cam->is_inside_tree() ? p_cam->get_global_transform() : p_cam->get_transform();
+    const float hoff = p_cam->get_h_offset();
+    const float voff = p_cam->get_v_offset();
+    if (hoff != 0.0f || voff != 0.0f) {
+        cam_xf.origin += cam_xf.basis.get_column(0) * hoff + cam_xf.basis.get_column(1) * voff;
+    }
+    const Vector3 cam_world = cam_xf.origin;
     const Vector3 cam_local = inv_xf.xform(cam_world);
 
     const Vector3 scl = world_xf.basis.get_scale();
@@ -674,8 +685,42 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
     const Basis cam_basis = p_cam->is_inside_tree() ? p_cam->get_global_basis() : p_cam->get_basis();
     const Basis local_cam_basis = (inv_xf.basis * cam_basis).orthonormalized();
 
+    // Acquire latest asynchronous hardware Reverse-Z Hi-Z pyramid from GraniteHiZProvider
+    std::shared_ptr<const granite::HiZPyramid> hiz_pyr;
+    bool hiz_active = false;
+    float hiz_cam_delta = 0.0f;
+    float hiz_fwd_dot = 0.0f;
+    if (_hiz_occlusion_culling && use_frustum && !is_ortho && p_cam->is_inside_tree()) {
+        hiz_pyr = GraniteHiZProvider::get_latest_pyramid();
+        if (hiz_pyr && hiz_pyr->valid && !hiz_pyr->is_ortho) {
+            Engine* eng = Engine::get_singleton();
+            const uint64_t cur_frame = eng ? eng->get_process_frames() : 0ULL;
+            const uint64_t eff_hiz_frame = std::max(hiz_pyr->frame_id, GraniteHiZProvider::get_latest_valid_frame());
+            const bool frame_ok = (cur_frame >= hiz_pyr->frame_id) && (cur_frame <= eff_hiz_frame + 12ULL);
+            const Vector3 hiz_cam_pos(hiz_pyr->cam_pos[0], hiz_pyr->cam_pos[1], hiz_pyr->cam_pos[2]);
+            const Vector3 hiz_cam_fwd(hiz_pyr->cam_fwd[0], hiz_pyr->cam_fwd[1], hiz_pyr->cam_fwd[2]);
+            Vector3 cur_fwd = -cam_xf.basis.get_column(2);
+            if (cur_fwd.length_squared() > 1e-8f) {
+                cur_fwd = cur_fwd.normalized();
+            } else {
+                cur_fwd = Vector3(0.0f, 0.0f, -1.0f);
+            }
+            hiz_cam_delta = cam_world.distance_to(hiz_cam_pos);
+            hiz_fwd_dot = cur_fwd.dot(hiz_cam_fwd);
+            const bool aspect_ok = std::abs(vp_aspect - hiz_pyr->aspect) < 0.05f;
+            const bool fov_ok = std::abs(proj_y - std::abs(hiz_pyr->p11)) < 0.05f;
+            if (frame_ok && aspect_ok && fov_ok && hiz_cam_delta <= 12.0f && hiz_fwd_dot >= 0.5f) {
+                hiz_active = true;
+            }
+        }
+    }
+
+    const bool hiz_can_upgrade_pose = hiz_active && !_applied_hiz_for_pose &&
+        (hiz_pyr->generation != _last_hiz_gen) && (hiz_cam_delta <= 0.05f) && (hiz_fwd_dot > 0.9995f);
+    const bool hiz_dropped = (!hiz_active && _hiz_culled);
+
     // Camera-movement slack floor: skip DAG traversal in 0.0 us when camera & node stayed inside guaranteed margin!
-    if (!_force_cut && _debug_mode != DEBUG_ERROR_HEATMAP &&
+    if (!_force_cut && !hiz_can_upgrade_pose && !hiz_dropped && _debug_mode != DEBUG_ERROR_HEATMAP &&
         is_ortho == _last_is_ortho &&
         std::abs(proj_y - _last_proj_y) < 1e-5f &&
         std::abs(ortho_half_height - _last_ortho_half_h) < 1e-5f &&
@@ -690,9 +735,9 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
             rot_ok = (d0 > 0.999999f && d1 > 0.999999f);
         }
         const float cone_cap_local = 0.05f / max_scale;
-        const float allowed_move = use_cone
-            ? std::min(_decision_slack * 0.95f, cone_cap_local)
-            : (_decision_slack * 0.95f);
+        const float allowed_move = _hiz_culled
+            ? 1e-5f
+            : (use_cone ? std::min(_decision_slack * 0.95f, cone_cap_local) : (_decision_slack * 0.95f));
         if (rot_ok && moved_local <= allowed_move) {
             // Still touch active resident pages AND re-submit any deferred page requests while stationary!
             if (_page_streamer.is_valid() && _streamer_mesh_id > 0) {
@@ -712,6 +757,51 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
         }
     }
 
+    // Whole-mesh hardware Hi-Z occlusion early out (VISUAL ONLY — _shadow_visual stays active!)
+    if (hiz_active && _visual && (!_cast_shadows || (_shadow_visual && _shadow_visual->is_visible()))) {
+        Vector3 lc = _granite_mesh->get_bounding_sphere_center();
+        float local_r = _granite_mesh->get_bounding_sphere_radius();
+        if (local_r <= 0.0f) {
+            const AABB ab = _granite_mesh->get_aabb();
+            lc = ab.get_center();
+            local_r = ab.size.length() * 0.5f;
+        }
+        if (local_r > 0.0f) {
+            const Vector3 wc = world_xf.xform(lc);
+            const float* m = hiz_pyr->view_mat;
+            const float cv[3] = {
+                m[0] * wc.x + m[4] * wc.y + m[8]  * wc.z + m[12],
+                m[1] * wc.x + m[5] * wc.y + m[9]  * wc.z + m[13],
+                m[2] * wc.x + m[6] * wc.y + m[10] * wc.z + m[14],
+            };
+            const float r_pad = _granite_mesh->can_use_merged_opaque_shadow(_material_override) ? 0.0f : 0.6f;
+            if (hiz_pyr->is_view_sphere_occluded(cv, local_r * max_scale + r_pad, hiz_cam_delta)) {
+                _visual->set_visible(false);
+                _hiz_culled = true;
+                _last_cam_local = cam_local;
+                _last_local_cam_basis = local_cam_basis;
+                _last_proj_y = proj_y;
+                _last_vp_aspect = vp_aspect;
+                _last_is_ortho = is_ortho;
+                _last_ortho_half_h = ortho_half_height;
+                _last_znear_local = znear_local;
+                _last_eff_thresh = eff_thresh;
+                _decision_slack = 0.0f;
+                _applied_hiz_for_pose = (hiz_cam_delta <= 0.05f) && (hiz_fwd_dot > 0.9995f);
+                _last_hiz_gen = hiz_pyr->generation;
+                _force_cut = false;
+                _active_clusters = 0;
+                _active_triangles = 0;
+                _frustum_culled = 0;
+                _cone_culled = 0;
+                const auto t1 = std::chrono::high_resolution_clock::now();
+                _last_eval_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                return;
+            }
+        }
+    }
+    _hiz_culled = false;
+
     granite::CameraCutParams params;
     params.cam_x = cam_local.x;
     params.cam_y = cam_local.y;
@@ -726,26 +816,29 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
     _last_cut_params = params;
 
     if (use_frustum && p_cam->is_inside_tree()) {
-        TypedArray<Plane> wplanes = p_cam->get_frustum();
-        if (wplanes.size() >= 6) {
-            params.enable_frustum_cull = true;
-            for (int i = 0; i < 6; ++i) {
-                Plane wp = wplanes[i];
-                Vector3 n_in_world = -wp.normal;
-                Vector3 p0_local = inv_xf.xform(wp.normal * wp.d);
-                Vector3 n_in_local = world_xf.basis.transposed().xform(n_in_world);
-                const float nlen = n_in_local.length();
-                if (nlen > 1e-6f) {
-                    n_in_local /= nlen;
-                }
-                params.frustum_planes[i] = {
-                    n_in_local.x,
-                    n_in_local.y,
-                    n_in_local.z,
-                    -n_in_local.dot(p0_local)
-                };
+        // Compute live batch-local frustum planes directly from cam_proj * (inv_cam * world_xf)
+        // (zero 1-frame Camera3D::get_frustum() lag and zero TypedArray<Plane> allocation!)
+        const Projection local_to_clip = p_cam->get_camera_projection() * Projection(cam_xf.affine_inverse() * world_xf);
+        auto set_plane = [&](int idx, float a, float b, float c, float d) {
+            const float len = std::sqrt(a * a + b * b + c * c);
+            if (len > 1e-6f) {
+                const float inv = 1.0f / len;
+                params.frustum_planes[idx] = {a * inv, b * inv, c * inv, d * inv};
+            } else {
+                params.frustum_planes[idx] = {0.0f, 0.0f, 0.0f, 1.0f};
             }
-        }
+        };
+        const float r0x = local_to_clip.columns[0].x, r0y = local_to_clip.columns[1].x, r0z = local_to_clip.columns[2].x, r0w = local_to_clip.columns[3].x;
+        const float r1x = local_to_clip.columns[0].y, r1y = local_to_clip.columns[1].y, r1z = local_to_clip.columns[2].y, r1w = local_to_clip.columns[3].y;
+        const float r2x = local_to_clip.columns[0].z, r2y = local_to_clip.columns[1].z, r2z = local_to_clip.columns[2].z, r2w = local_to_clip.columns[3].z;
+        const float r3x = local_to_clip.columns[0].w, r3y = local_to_clip.columns[1].w, r3z = local_to_clip.columns[2].w, r3w = local_to_clip.columns[3].w;
+        set_plane(0, r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w);
+        set_plane(1, r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w);
+        set_plane(2, r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w);
+        set_plane(3, r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w);
+        set_plane(4, r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w);
+        set_plane(5, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);
+        params.enable_frustum_cull = true;
     }
 
     RenderingServer* rs = RenderingServer::get_singleton();
@@ -836,6 +929,12 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
         _gpu_uploads++;
     }
 
+    if (_visual) {
+        const bool can_hide_visual = (total_active_tris == 0) &&
+            (!_cast_shadows || (_shadow_visual && _shadow_visual->is_visible()));
+        _visual->set_visible(!can_hide_visual);
+    }
+
     _last_cam_local = cam_local;
     _last_local_cam_basis = local_cam_basis;
     _last_proj_y = proj_y;
@@ -845,6 +944,10 @@ void GraniteMeshInstance3D::_update_cut_for_camera(Camera3D* p_cam, bool p_edito
     _last_znear_local = znear_local;
     _last_eff_thresh = eff_thresh;
     _decision_slack = min_slack;
+    _applied_hiz_for_pose = hiz_active && (hiz_cam_delta <= 0.05f) && (hiz_fwd_dot > 0.9995f);
+    if (hiz_active) {
+        _last_hiz_gen = hiz_pyr->generation;
+    }
 
     _force_cut = false;
     _force_full_upload = false;
@@ -911,8 +1014,9 @@ void GraniteMeshInstance3D::set_material_override(const Ref<Material>& p_materia
     if (_visual && _debug_mode == DEBUG_OFF) {
         _visual->set_material_override(_material_override);
     }
-    if (_shadow_visual) {
-        _shadow_visual->set_material_override(_material_override);
+    if (_shadow_mesh.is_valid() || _shadow_visual) {
+        _shadow_mesh.unref();
+        _update_shadow_setup();
     }
 }
 Ref<Material> GraniteMeshInstance3D::get_material_override() const { return _material_override; }
@@ -938,6 +1042,15 @@ void GraniteMeshInstance3D::set_backface_cone_culling(bool p_enabled) {
     _update_shadow_setup();
 }
 bool GraniteMeshInstance3D::get_backface_cone_culling() const { return _backface_cone_culling; }
+
+void GraniteMeshInstance3D::set_hiz_occlusion_culling(bool p_enabled) {
+    if (_hiz_occlusion_culling == p_enabled) return;
+    _hiz_occlusion_culling = p_enabled;
+    _force_cut = true;
+    _applied_hiz_for_pose = false;
+    _update_shadow_setup();
+}
+bool GraniteMeshInstance3D::get_hiz_occlusion_culling() const { return _hiz_occlusion_culling; }
 
 void GraniteMeshInstance3D::set_freeze_lod(bool p_frozen) { _freeze_lod = p_frozen; }
 bool GraniteMeshInstance3D::get_freeze_lod() const { return _freeze_lod; }
@@ -995,6 +1108,7 @@ Dictionary GraniteMeshInstance3D::get_live_stats() const {
         : 0.0;
     d["frustum_culled"] = _frustum_culled;
     d["cone_culled"] = _cone_culled;
+    d["hiz_culled"] = _hiz_culled;
     d["last_eval_us"] = _last_eval_us;
     d["gpu_uploads"] = _gpu_uploads;
     d["slack_skips"] = _slack_skips;

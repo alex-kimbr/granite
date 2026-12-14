@@ -1,9 +1,13 @@
 #[compute]
 #version 460
 
-// Granite v1.0 GPU-Driven Cluster-DAG Culler + Conservative Power-of-Two Hi-Z + Indirect Stream Compactor
-// Uses 2D compute dispatch (X = clusters, Y = instances) with push-constant offsets so D3D12's 65535
-// max groups per dimension is NEVER exceeded and uint32 job counts NEVER overflow.
+// Granite v1.1 GPU-Driven Cluster-DAG Culler + Mara & McGuire Analytical Hi-Z + Workgroup-Compacted Stream
+// Optimizations (100% lossless):
+//   1. Workgroup-uniform instance loading & mat3 inverse(M) computed ONCE per 64-lane workgroup.
+//   2. Mara & McGuire (2013) exact analytical perspective sphere-to-screen AABB projection for Hi-Z:
+//      replaces 8x cube-corner mat4 projections with 1 view-space transform + closed-form tangent-cone bounds
+//      (faster ALU AND tighter screen-space rect + exact front-pole depth!).
+//   3. Workgroup shared-memory compaction: 1 global stream/counter atomic per workgroup instead of 64.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -78,6 +82,9 @@ layout(set = 0, binding = 6, std430) buffer CountersBuf {
 
 layout(set = 0, binding = 7, std140) uniform IndirectCullUniforms {
     mat4 view_proj;
+    mat4 view_mat;
+    vec4 proj_params;         // x = P00, y = P11, z = P22, w = P32
+    vec4 proj_offs;           // x = P20, y = P21, zw = reserved
     vec4 cam_pos_proj;        // xyz = cam_world, w = proj_y * 0.5
     vec4 thresh_near_ortho;   // x = error_threshold, y = znear_world, z = ortho_half_height, w = is_ortho (>0.5)
     uvec4 counts_flags;       // x = cluster_count, y = instance_count, z = flags (1=frustum, 2=cone, 4=hiz), w = max_stream_verts
@@ -90,6 +97,18 @@ layout(set = 0, binding = 8) uniform sampler2D u_hiz_pyramid;
 layout(push_constant, std430) uniform DispatchOffsets {
     uvec4 base; // x = cluster_base, y = instance_base, zw = reserved
 } pc;
+
+shared InstanceGpu s_inst;
+shared vec3 s_cam_local;
+shared uint s_can_cone;
+shared uint s_emit_clusters;
+shared uint s_emit_tris;
+shared uint s_emit_verts;
+shared uint s_frustum_cnt;
+shared uint s_cone_cnt;
+shared uint s_hiz_cnt;
+shared uint s_base_vert;
+shared uint s_wg_fits;
 
 vec3 xform_point(InstanceGpu inst, vec3 p) {
     return vec3(
@@ -130,54 +149,67 @@ bool outside_frustum_world(vec3 world_c, float world_r) {
     return false;
 }
 
-// Affine-invariant instance-local normal cone culling (exact under arbitrary non-uniform scale & shear!)
-bool backface_culled_local(InstanceGpu inst, ClusterGpu c) {
-    if (thresh_near_ortho.w > 0.5) return false; // Cone test uses perspective eye ray; disabled for ortho
+// Algebraic zero-sqrt affine-invariant instance-local normal cone test (uses workgroup-shared cam_local!)
+bool backface_culled_shared(ClusterGpu c) {
+    if (s_can_cone == 0u) return false;
     float cutoff = c.cone_apex_cut.w;
     if (cutoff > 1.0) return false;
-    if (inst.scale_meta.y < 0.0) return false; // Mirrored transform: skip cone cull safely
-    mat3 M = inst_basis(inst);
-    float det = determinant(M);
-    if (abs(det) < 1.0e-8) return false;
-    vec3 t = vec3(inst.row0.w, inst.row1.w, inst.row2.w);
-    vec3 cam_local = inverse(M) * (cam_pos_proj.xyz - t);
-    vec3 v = c.cone_apex_cut.xyz - cam_local;
+    vec3 v = c.cone_apex_cut.xyz - s_cam_local;
     float len2 = dot(v, v);
     if (len2 < 1.0e-10) return false;
-    return dot(v, c.cone_axis_ref.xyz) >= cutoff * sqrt(len2);
+    float d = dot(v, c.cone_axis_ref.xyz);
+    float rhs2 = cutoff * cutoff * len2;
+    if (cutoff >= 0.0) {
+        return (d >= 0.0) && ((d * d) >= rhs2);
+    }
+    return (d >= 0.0) || ((d * d) <= rhs2);
 }
 
-// Exact integer texelFetch conservative reverse-Z Hi-Z occlusion test on Power-of-Two pyramid!
+// Exact integer texelFetch conservative reverse-Z Hi-Z occlusion test on Power-of-Two pyramid
+// using Mara & McGuire (2013) analytical perspective sphere projection (1 view transform vs 8 cube corners!).
 bool hiz_occluded_world(vec3 world_c, float world_r) {
-    vec3 to_c = world_c - cam_pos_proj.xyz;
-    float dist = length(to_c);
-    if (dist <= world_r + thresh_near_ortho.y * 2.0) {
-        return false; // Camera is inside or touching sphere
-    }
+    vec2 ndc_min;
+    vec2 ndc_max;
+    float max_z;
 
-    vec2 uv_min = vec2(1.0);
-    vec2 uv_max = vec2(0.0);
-    float max_z = 0.0; // Reverse-Z: largest Z = closest point to camera
-
-    for (int i = 0; i < 8; ++i) {
-        vec3 off = vec3(
-            ((i & 1) != 0) ? world_r : -world_r,
-            ((i & 2) != 0) ? world_r : -world_r,
-            ((i & 4) != 0) ? world_r : -world_r
-        );
-        vec4 clip = view_proj * vec4(world_c + off, 1.0);
-        if (clip.w <= 1.0e-4) {
-            return false; // Crosses near plane -> never cull
+    if (thresh_near_ortho.w > 0.5) {
+        vec4 clip_c = view_proj * vec4(world_c, 1.0);
+        vec2 half_xy = vec2(abs(proj_params.x), abs(proj_params.y)) * world_r;
+        ndc_min = clip_c.xy - half_xy;
+        ndc_max = clip_c.xy + half_xy;
+        max_z = clip_c.z + abs(proj_params.z) * world_r;
+        if (max_z >= 1.0) {
+            return false; // Touches near plane
         }
-        vec3 ndc = clip.xyz / clip.w;
-        vec2 uv = ndc.xy * 0.5 + 0.5;
-        uv_min = min(uv_min, uv);
-        uv_max = max(uv_max, uv);
-        max_z = max(max_z, ndc.z);
+    } else {
+        vec3 cv = (view_mat * vec4(world_c, 1.0)).xyz;
+        float z = -cv.z;
+        float z_front = z - world_r;
+        if (z_front <= thresh_near_ortho.y * 1.5) {
+            return false; // Camera is inside or sphere approaches near plane -> never cull
+        }
+
+        // Exact closest reverse-Z depth at sphere front pole (z_v = -z_front)
+        max_z = (proj_params.z * (-z_front) + proj_params.w) / z_front;
+
+        // Exact Mara & McGuire (2013) tangent-cone slopes (guaranteed denom > 0 since z > world_r)
+        float r2 = world_r * world_r;
+        float z2 = z * z;
+
+        float tx = sqrt(max(cv.x * cv.x + z2 - r2, 0.0));
+        float x0 = proj_params.x * ((cv.x * tx - z * world_r) / (z * tx + cv.x * world_r)) - proj_offs.x;
+        float x1 = proj_params.x * ((cv.x * tx + z * world_r) / (z * tx - cv.x * world_r)) - proj_offs.x;
+
+        float ty = sqrt(max(cv.y * cv.y + z2 - r2, 0.0));
+        float y0 = proj_params.y * ((cv.y * ty - z * world_r) / (z * ty + cv.y * world_r)) - proj_offs.y;
+        float y1 = proj_params.y * ((cv.y * ty + z * world_r) / (z * ty - cv.y * world_r)) - proj_offs.y;
+
+        ndc_min = vec2(min(x0, x1), min(y0, y1));
+        ndc_max = vec2(max(x0, x1), max(y0, y1));
     }
 
-    uv_min = clamp(uv_min, vec2(0.0), vec2(1.0));
-    uv_max = clamp(uv_max, vec2(0.0), vec2(1.0));
+    vec2 uv_min = clamp(ndc_min * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    vec2 uv_max = clamp(ndc_max * 0.5 + 0.5, vec2(0.0), vec2(1.0));
 
     ivec2 src_sz = ivec2(hiz_meta.xy);
     ivec2 px_min = clamp(ivec2(floor(uv_min * vec2(src_sz))), ivec2(0), max(src_sz - ivec2(1), ivec2(0)));
@@ -220,70 +252,137 @@ void main() {
     uint instance_count = counts_flags.y;
     uint ci = pc.base.x + gl_GlobalInvocationID.x;
     uint inst_id = pc.base.y + gl_GlobalInvocationID.y;
-    if (ci >= cluster_count || inst_id >= instance_count) {
-        return;
-    }
+    uint lid = gl_LocalInvocationIndex;
+    uint flags = counts_flags.z;
+    uint max_verts = counts_flags.w;
 
-    InstanceGpu inst = instances[inst_id];
-    ClusterGpu c = clusters[ci];
-    GroupGpu parent_g = groups[c.group_id];
-    float thresh = thresh_near_ortho.x;
-
-    if (project_error_world(inst, parent_g.sphere, parent_g.error) <= thresh) {
-        return;
-    }
-
-    int refined = floatBitsToInt(c.cone_axis_ref.w);
-    if (refined >= 0) {
-        GroupGpu child_g = groups[uint(refined)];
-        if (project_error_world(inst, child_g.sphere, child_g.error) > thresh) {
-            return;
+    // 1. Workgroup-uniform setup: load InstanceGpu and invert its 3x3 basis ONCE per workgroup!
+    if (lid == 0u) {
+        s_emit_clusters = 0u;
+        s_emit_tris = 0u;
+        s_emit_verts = 0u;
+        s_frustum_cnt = 0u;
+        s_cone_cnt = 0u;
+        s_hiz_cnt = 0u;
+        s_base_vert = 0u;
+        s_wg_fits = 0u;
+        s_can_cone = 0u;
+        if (inst_id < instance_count) {
+            InstanceGpu inst = instances[inst_id];
+            s_inst = inst;
+            if ((flags & 2u) != 0u && thresh_near_ortho.w <= 0.5 && inst.scale_meta.y >= 0.0) {
+                mat3 M = inst_basis(inst);
+                float det = determinant(M);
+                if (abs(det) >= 1.0e-8) {
+                    vec3 t = vec3(inst.row0.w, inst.row1.w, inst.row2.w);
+                    s_cam_local = inverse(M) * (cam_pos_proj.xyz - t);
+                    s_can_cone = 1u;
+                }
+            }
         }
     }
+    barrier();
 
-    uint flags = counts_flags.z;
-    vec3 wc = xform_point(inst, c.sphere.xyz);
-    float wr = c.sphere.w * inst.scale_meta.x;
+    // 2. Per-cluster LOD cut + frustum + cone + Mara-McGuire Hi-Z test
+    bool emit = false;
+    uint local_vert_off = 0u;
+    ClusterGpu c;
 
-    if ((flags & 1u) != 0u && outside_frustum_world(wc, wr)) {
-        atomicAdd(frustum_culled, 1u);
-        return;
+    if (ci < cluster_count && inst_id < instance_count) {
+        InstanceGpu inst = s_inst;
+        c = clusters[ci];
+        GroupGpu parent_g = groups[c.group_id];
+        float thresh = thresh_near_ortho.x;
+
+        bool in_cut = (project_error_world(inst, parent_g.sphere, parent_g.error) > thresh);
+        if (in_cut) {
+            int refined = floatBitsToInt(c.cone_axis_ref.w);
+            if (refined >= 0) {
+                GroupGpu child_g = groups[uint(refined)];
+                if (project_error_world(inst, child_g.sphere, child_g.error) > thresh) {
+                    in_cut = false;
+                }
+            }
+        }
+
+        if (in_cut) {
+            vec3 wc = xform_point(inst, c.sphere.xyz);
+            float wr = c.sphere.w * inst.scale_meta.x;
+            bool culled = false;
+
+            if ((flags & 1u) != 0u && outside_frustum_world(wc, wr)) {
+                atomicAdd(s_frustum_cnt, 1u);
+                culled = true;
+            }
+            if (!culled && (flags & 2u) != 0u && backface_culled_shared(c)) {
+                atomicAdd(s_cone_cnt, 1u);
+                culled = true;
+            }
+            if (!culled && (flags & 4u) != 0u && hiz_meta.z > 0u && hiz_occluded_world(wc, wr)) {
+                atomicAdd(s_hiz_cnt, 1u);
+                culled = true;
+            }
+            if (!culled) {
+                emit = true;
+                local_vert_off = atomicAdd(s_emit_verts, c.index_count);
+                atomicAdd(s_emit_clusters, 1u);
+                atomicAdd(s_emit_tris, c.index_count / 3u);
+            }
+        }
     }
+    barrier();
 
-    if ((flags & 2u) != 0u && backface_culled_local(inst, c)) {
-        atomicAdd(cone_culled, 1u);
-        return;
-    }
+    // 3. Single workgroup-level global stream & counter reservation (64x less L2 atomic contention!)
+    if (lid == 0u) {
+        if (s_frustum_cnt > 0u) atomicAdd(frustum_culled, s_frustum_cnt);
+        if (s_cone_cnt > 0u) atomicAdd(cone_culled, s_cone_cnt);
+        if (s_hiz_cnt > 0u) atomicAdd(hiz_culled, s_hiz_cnt);
 
-    if ((flags & 4u) != 0u && hiz_meta.z > 0u && hiz_occluded_world(wc, wr)) {
-        atomicAdd(hiz_culled, 1u);
-        return;
+        if (s_emit_verts > 0u) {
+            if (stream_cursor >= max_verts) {
+                s_base_vert = max_verts;
+                s_wg_fits = 0u;
+                atomicAdd(overflow_dropped, s_emit_clusters);
+            } else {
+                uint base = atomicAdd(stream_cursor, s_emit_verts);
+                s_base_vert = base;
+                if (base < max_verts && s_emit_verts <= max_verts - base) {
+                    s_wg_fits = 1u;
+                    atomicMax(indirect_cmd.vertex_count, base + s_emit_verts);
+                    atomicAdd(active_clusters, s_emit_clusters);
+                    atomicAdd(active_triangles, s_emit_tris);
+                } else {
+                    s_wg_fits = 2u; // Partial overflow boundary: per-lane exact check below
+                }
+            }
+        }
     }
+    barrier();
 
-    // Race-free, wrap-free monotonic stream reservation!
-    uint max_verts = counts_flags.w;
-    if (stream_cursor >= max_verts) {
-        atomicAdd(overflow_dropped, 1u);
-        return;
+    // 4. Write compacted visible vertex stream
+    if (emit && s_wg_fits != 0u) {
+        uint base = s_base_vert + local_vert_off;
+        bool fits = (s_wg_fits == 1u);
+        if (!fits) {
+            if (base < max_verts && c.index_count <= max_verts - base) {
+                fits = true;
+                atomicMax(indirect_cmd.vertex_count, base + c.index_count);
+                atomicAdd(active_clusters, 1u);
+                atomicAdd(active_triangles, c.index_count / 3u);
+            } else {
+                atomicAdd(overflow_dropped, 1u);
+            }
+        }
+        if (fits) {
+            bool flip_winding = (s_inst.scale_meta.y < 0.0);
+            for (uint k = 0u; k + 2u < c.index_count; k += 3u) {
+                uint v0 = cluster_indices[c.index_offset + k + 0u];
+                uint v1 = cluster_indices[c.index_offset + k + (flip_winding ? 2u : 1u)];
+                uint v2 = cluster_indices[c.index_offset + k + (flip_winding ? 1u : 2u)];
+                visible_stream[base + k + 0u] = uvec4(v0, inst_id, ci, 0u);
+                visible_stream[base + k + 1u] = uvec4(v1, inst_id, ci, 0u);
+                visible_stream[base + k + 2u] = uvec4(v2, inst_id, ci, 0u);
+            }
+        }
     }
-    uint base = atomicAdd(stream_cursor, c.index_count);
-    if (base >= max_verts || c.index_count > max_verts - base) {
-        atomicAdd(overflow_dropped, 1u);
-        return;
-    }
-
-    // Mirrored instances (det < 0) reverse triangle winding right here so ONE pipeline renders everything cleanly!
-    bool flip_winding = (inst.scale_meta.y < 0.0);
-    for (uint k = 0u; k + 2u < c.index_count; k += 3u) {
-        uint v0 = cluster_indices[c.index_offset + k + 0u];
-        uint v1 = cluster_indices[c.index_offset + k + (flip_winding ? 2u : 1u)];
-        uint v2 = cluster_indices[c.index_offset + k + (flip_winding ? 1u : 2u)];
-        visible_stream[base + k + 0u] = uvec4(v0, inst_id, ci, 0u);
-        visible_stream[base + k + 1u] = uvec4(v1, inst_id, ci, 0u);
-        visible_stream[base + k + 2u] = uvec4(v2, inst_id, ci, 0u);
-    }
-
-    atomicMax(indirect_cmd.vertex_count, base + c.index_count);
-    atomicAdd(active_clusters, 1u);
-    atomicAdd(active_triangles, c.index_count / 3u);
 }

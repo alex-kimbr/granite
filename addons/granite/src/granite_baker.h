@@ -2,6 +2,7 @@
 
 #include "granite_mesh.h"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
@@ -35,6 +36,15 @@ public:
         float p_uv_weight = 0.5f,
         float p_normal_weight = 0.5f,
         bool p_protect_uv_seams = true
+    );
+
+    // Optimize any ArrayMesh in native C++20 via meshoptimizer (post-transform vertex cache + overdraw +
+    // optional conservative border-locked sub-pixel LOD index buffers), preserving ALL vertex attributes
+    // including CUSTOM0..3 half-float instance matrices!
+    static Ref<ArrayMesh> optimize_mesh_lods(
+        const Ref<ArrayMesh>& p_mesh,
+        bool p_generate_lods = true,
+        float p_lod_error_safety = 2.0f
     );
 };
 

@@ -1,9 +1,11 @@
 #[compute]
 #version 460
 
-// Granite v1.0 Multi-Instance GPU Cluster-DAG Culler & Indirect Draw Benchmark
-// Uses 2D compute dispatch (X = clusters, Y = instances) with push-constant offsets so D3D12's 65535
-// max groups per dimension is NEVER exceeded and uint32 job counts NEVER overflow.
+// Granite v1.1 Multi-Instance GPU Cluster-DAG Culler & Indirect Draw Benchmark
+// Optimizations (100% lossless):
+//   1. Workgroup-uniform instance loading & mat3 inverse(M) computed ONCE per 64-lane workgroup in shared memory.
+//   2. Algebraic zero-sqrt normal cone culling.
+//   3. Workgroup shared-memory compaction: 1 global atomic per workgroup instead of 64 (64x less L2 contention!).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -74,6 +76,15 @@ layout(push_constant, std430) uniform DispatchOffsets {
     uvec4 base; // x = cluster_base, y = instance_base, zw = reserved
 } pc;
 
+shared InstanceGpu s_inst;
+shared vec3 s_cam_local;
+shared uint s_can_cone;
+shared uint s_emit_count;
+shared uint s_tri_count;
+shared uint s_frustum_count;
+shared uint s_cone_count;
+shared uint s_base_slot;
+
 vec3 xform_point(InstanceGpu inst, vec3 p) {
     return vec3(
         dot(inst.row0.xyz, p) + inst.row0.w,
@@ -106,29 +117,27 @@ float project_error_world(InstanceGpu inst, vec4 local_sphere, float local_err) 
 
 bool outside_frustum_world(vec3 world_c, float world_r) {
     for (int i = 0; i < 6; ++i) {
-        float d = dot(frustum_planes[i].xyz, world_c) + frustum_planes[i].w;
-        if (d < -world_r) {
+        if (dot(frustum_planes[i].xyz, world_c) + frustum_planes[i].w < -world_r) {
             return true;
         }
     }
     return false;
 }
 
-// Affine-invariant instance-local normal cone test (exact under non-uniform scale!)
-bool backface_culled_local(InstanceGpu inst, ClusterGpu c) {
-    if (thresh_near_ortho.w > 0.5) return false; // Cone test uses perspective eye ray; disabled for ortho
+// Algebraic zero-sqrt affine-invariant instance-local normal cone test (uses workgroup-shared cam_local!)
+bool backface_culled_shared(ClusterGpu c) {
+    if (s_can_cone == 0u) return false;
     float cutoff = c.cone_apex_cut.w;
     if (cutoff > 1.0) return false;
-    if (inst.scale_meta.y < 0.0) return false;
-    mat3 M = inst_basis(inst);
-    float det = determinant(M);
-    if (abs(det) < 1.0e-8) return false;
-    vec3 t = vec3(inst.row0.w, inst.row1.w, inst.row2.w);
-    vec3 cam_local = inverse(M) * (cam_pos_proj.xyz - t);
-    vec3 v = c.cone_apex_cut.xyz - cam_local;
+    vec3 v = c.cone_apex_cut.xyz - s_cam_local;
     float len2 = dot(v, v);
     if (len2 < 1.0e-10) return false;
-    return dot(v, c.cone_axis_ref.xyz) >= cutoff * sqrt(len2);
+    float d = dot(v, c.cone_axis_ref.xyz);
+    float rhs2 = cutoff * cutoff * len2;
+    if (cutoff >= 0.0) {
+        return (d >= 0.0) && ((d * d) >= rhs2);
+    }
+    return (d >= 0.0) || ((d * d) <= rhs2);
 }
 
 void main() {
@@ -136,50 +145,102 @@ void main() {
     uint instance_count = counts_flags.y;
     uint ci = pc.base.x + gl_GlobalInvocationID.x;
     uint inst_id = pc.base.y + gl_GlobalInvocationID.y;
-    if (ci >= cluster_count || inst_id >= instance_count) {
-        return;
-    }
-
-    InstanceGpu inst = instances[inst_id];
-    ClusterGpu c = clusters[ci];
-    GroupGpu parent_g = groups[c.group_id];
-    float thresh = thresh_near_ortho.x;
-
-    if (project_error_world(inst, parent_g.sphere, parent_g.error) <= thresh) {
-        return;
-    }
-
-    int refined = floatBitsToInt(c.cone_axis_ref.w);
-    if (refined >= 0) {
-        GroupGpu child_g = groups[uint(refined)];
-        if (project_error_world(inst, child_g.sphere, child_g.error) > thresh) {
-            return;
-        }
-    }
-
+    uint lid = gl_LocalInvocationIndex;
     uint flags = counts_flags.z;
-    if ((flags & 1u) != 0u) {
-        vec3 wc = xform_point(inst, c.sphere.xyz);
-        float wr = c.sphere.w * inst.scale_meta.x;
-        if (outside_frustum_world(wc, wr)) {
-            atomicAdd(frustum_culled, 1u);
-            return;
+
+    // 1. Workgroup-uniform setup: load InstanceGpu and invert its 3x3 basis ONCE for all 64 lanes!
+    if (lid == 0u) {
+        s_emit_count = 0u;
+        s_tri_count = 0u;
+        s_frustum_count = 0u;
+        s_cone_count = 0u;
+        s_base_slot = 0u;
+        s_can_cone = 0u;
+        if (inst_id < instance_count) {
+            InstanceGpu inst = instances[inst_id];
+            s_inst = inst;
+            if ((flags & 2u) != 0u && thresh_near_ortho.w <= 0.5 && inst.scale_meta.y >= 0.0) {
+                mat3 M = inst_basis(inst);
+                float det = determinant(M);
+                if (abs(det) >= 1.0e-8) {
+                    vec3 t = vec3(inst.row0.w, inst.row1.w, inst.row2.w);
+                    s_cam_local = inverse(M) * (cam_pos_proj.xyz - t);
+                    s_can_cone = 1u;
+                }
+            }
         }
     }
+    barrier();
 
-    if ((flags & 2u) != 0u && backface_culled_local(inst, c)) {
-        atomicAdd(cone_culled, 1u);
-        return;
+    // 2. Per-cluster LOD cut + frustum + cone test (strictly uniform control flow across barriers!)
+    bool emit = false;
+    uint local_slot = 0u;
+    ClusterGpu c;
+
+    if (ci < cluster_count && inst_id < instance_count) {
+        InstanceGpu inst = s_inst;
+        c = clusters[ci];
+        GroupGpu parent_g = groups[c.group_id];
+        float thresh = thresh_near_ortho.x;
+
+        bool in_cut = (project_error_world(inst, parent_g.sphere, parent_g.error) > thresh);
+        if (in_cut) {
+            int refined = floatBitsToInt(c.cone_axis_ref.w);
+            if (refined >= 0) {
+                GroupGpu child_g = groups[uint(refined)];
+                if (project_error_world(inst, child_g.sphere, child_g.error) > thresh) {
+                    in_cut = false;
+                }
+            }
+        }
+
+        if (in_cut) {
+            bool culled = false;
+            if ((flags & 1u) != 0u) {
+                vec3 wc = xform_point(inst, c.sphere.xyz);
+                float wr = c.sphere.w * inst.scale_meta.x;
+                if (outside_frustum_world(wc, wr)) {
+                    atomicAdd(s_frustum_count, 1u);
+                    culled = true;
+                }
+            }
+            if (!culled && (flags & 2u) != 0u && backface_culled_shared(c)) {
+                atomicAdd(s_cone_count, 1u);
+                culled = true;
+            }
+            if (!culled) {
+                emit = true;
+                local_slot = atomicAdd(s_emit_count, 1u);
+                atomicAdd(s_tri_count, c.index_count / 3u);
+            }
+        }
     }
+    barrier();
 
-    uint slot = atomicAdd(draw_count, 1u);
-    atomicAdd(active_triangles, c.index_count / 3u);
+    // 3. Single workgroup-level global atomic commit (64x less L2 atomic contention!)
+    if (lid == 0u) {
+        if (s_emit_count > 0u) {
+            s_base_slot = atomicAdd(draw_count, s_emit_count);
+            atomicAdd(active_triangles, s_tri_count);
+        }
+        if (s_frustum_count > 0u) {
+            atomicAdd(frustum_culled, s_frustum_count);
+        }
+        if (s_cone_count > 0u) {
+            atomicAdd(cone_culled, s_cone_count);
+        }
+    }
+    barrier();
 
-    if (slot < counts_flags.w) {
-        cmds[slot].index_count = c.index_count;
-        cmds[slot].instance_count = 1u;
-        cmds[slot].first_index = c.index_offset;
-        cmds[slot].vertex_offset = 0;
-        cmds[slot].first_instance = inst_id;
+    // 4. Write compacted indirect draw commands
+    if (emit) {
+        uint slot = s_base_slot + local_slot;
+        if (slot < counts_flags.w) {
+            cmds[slot].index_count = c.index_count;
+            cmds[slot].instance_count = 1u;
+            cmds[slot].first_index = c.index_offset;
+            cmds[slot].vertex_offset = 0;
+            cmds[slot].first_instance = inst_id;
+        }
     }
 }

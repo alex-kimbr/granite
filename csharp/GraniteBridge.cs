@@ -5,10 +5,12 @@ using Godot;
 namespace Granite.Interop;
 
 /// <summary>
-/// Strongly-typed C# interop bridge to the native C++20 Granite v1.0 GDExtension (`addons/granite/`).
-/// Lets Inward's C# world builders bake meshes into crack-free Cluster LOD DAGs, stream Format v3 pages
-/// asynchronously via `GranitePageStreamer`, and spawn `GraniteMeshInstance3D`, `GraniteClusterBatch3D`,
-/// or `GraniteCompositorEffect` with zero manual Blender LOD authoring.
+/// Strongly-typed C# interop bridge to the native C++20 Granite v1.4 GDExtension (`addons/granite/`).
+/// Lets Godot .NET (C#) projects bake meshes into crack-free Cluster LOD DAGs, optimize static MultiMesh
+/// LODs with seam-locked attribute simplification, stream Format v3 pages asynchronously via
+/// `GranitePageStreamer`, run hardware reverse-Z Hi-Z occlusion culling via `GraniteHiZProvider` +
+/// `GraniteHiZCuller3D`, and spawn `GraniteMeshInstance3D`, `GraniteClusterBatch3D`, or
+/// `GraniteCompositorEffect` with zero manual LOD authoring.
 /// </summary>
 public static class GraniteBridge
 {
@@ -38,6 +40,17 @@ public static class GraniteBridge
         if (!IsAvailable) return null;
         var res = ClassDB.ClassCallStatic("GraniteBaker", "bake_scene_node", root, maxTriangles, uvWeight, normalWeight, protectUvSeams);
         return res.As<Resource>();
+    }
+
+    /// <summary>
+    /// Optimizes vertex/index cache locality and generates attribute-weighted, UV/dye/piece-seam-locked
+    /// meshoptimizer LODs on a Godot ArrayMesh.
+    /// </summary>
+    public static ArrayMesh OptimizeMeshLods(ArrayMesh mesh, bool generateLods = true, float lodErrorSafety = 2.0f)
+    {
+        if (!IsAvailable || mesh is null) return mesh!;
+        var res = ClassDB.ClassCallStatic("GraniteBaker", "optimize_mesh_lods", mesh, generateLods, lodErrorSafety).As<ArrayMesh>();
+        return res ?? mesh;
     }
 
     public static Resource? LoadGraniteFile(string path)
@@ -87,6 +100,24 @@ public static class GraniteBridge
         return streamer;
     }
 
+    public static CompositorEffect? CreateHiZProvider()
+    {
+        if (!ClassDB.ClassExists("GraniteHiZProvider")) return null;
+        return ClassDB.Instantiate("GraniteHiZProvider").As<CompositorEffect>();
+    }
+
+    public static Node3D? CreateHiZCuller(string name = "GraniteHiZCuller")
+    {
+        if (!ClassDB.ClassExists("GraniteHiZCuller3D")) return null;
+        var node = ClassDB.Instantiate("GraniteHiZCuller3D").As<Node3D>();
+        if (node is not null)
+        {
+            node.Name = name;
+            node.PhysicsInterpolationMode = Node.PhysicsInterpolationModeEnum.Off;
+        }
+        return node;
+    }
+
     public static CompositorEffect? CreateCompositorEffect(
         Resource graniteMesh,
         IReadOnlyList<Transform3D> transforms,
@@ -118,6 +149,7 @@ public static class GraniteBridge
         var node = ClassDB.Instantiate("GraniteMeshInstance3D").As<Node3D>();
         if (node is null) return null;
         node.Name = name;
+        node.PhysicsInterpolationMode = Node.PhysicsInterpolationModeEnum.Off;
         if (materialOverride is not null) node.Set("material_override", materialOverride);
         node.Set("pixel_error_threshold", pixelError);
         node.Set("cast_shadows", castShadows);
@@ -144,7 +176,8 @@ public static class GraniteBridge
         float extraCullMargin = 200f,
         float shadowDistance = 160f,
         int shadowLodTier = 3,
-        bool frustumCulling = true)
+        bool frustumCulling = true,
+        uint renderLayers = 1u)
     {
         if (!IsAvailable || graniteMesh is null) return null;
         if (!graniteMesh.Call("is_fully_resident").AsBool())
@@ -155,6 +188,7 @@ public static class GraniteBridge
         var batch = ClassDB.Instantiate("GraniteClusterBatch3D").As<Node3D>();
         if (batch is null) return null;
         batch.Name = name;
+        batch.PhysicsInterpolationMode = Node.PhysicsInterpolationModeEnum.Off;
         if (materialOverride is not null) batch.Set("material_override", materialOverride);
         batch.Set("pixel_error_threshold", pixelError);
         batch.Set("max_draw_distance", maxDrawDistance);
@@ -163,6 +197,7 @@ public static class GraniteBridge
         batch.Set("cast_shadows", castShadows);
         batch.Set("extra_cull_margin", extraCullMargin);
         batch.Set("frustum_culling", frustumCulling);
+        if (renderLayers != 1u) batch.Set("render_layers", renderLayers);
         batch.Set("granite_mesh", graniteMesh);
 
         // Bulk 12-float packed upload (zero per-Transform3D Variant boxing!)
@@ -181,4 +216,3 @@ public static class GraniteBridge
         return batch;
     }
 }
-

@@ -213,4 +213,72 @@ bool evict_surface_page(SurfaceDag& dag, uint32_t page_index);
 // Fast structural safety validator run automatically on load and before GPU use
 bool validate_loaded_surface(const SurfaceDag& s, std::string* out_error = nullptr);
 
+// Exact EPOS-14 + iterative containment minimal bounding sphere (guaranteed to enclose every vertex
+// with radius <= AABB circumsphere radius, tightening frustum/shadow culling & LOD distances losslessly).
+struct BoundingSphere {
+    float center[3] = {0.0f, 0.0f, 0.0f};
+    float radius = 0.0f;
+};
+BoundingSphere compute_minimal_bounding_sphere(const float* positions, uint32_t vertex_count);
+BoundingSphere compute_minimal_bounding_sphere(const std::vector<SurfaceDag>& surfaces);
+
+// Exact Swept Directional-Light Shadow Frustum Hull:
+// Given 8 convex receiver-frustum corners, 6 inward unit camera frustum planes, and unit vector
+// `toward_sun` pointing from receiver toward the directional light (all in the same space), builds
+// up to 11 inward unit planes (5 light-space slab planes + all camera planes with dot(n, L) >= 0).
+// Any sphere strictly outside ANY output plane mathematically CANNOT cast a shadow intersecting the frustum.
+uint32_t build_swept_shadow_hull_planes(
+    const float frustum_corners[8][3],
+    const Plane cam_planes[6],
+    const float toward_sun[3],
+    Plane out_planes[11]
+);
+
+// Mara & McGuire (2013) exact analytical perspective sphere-to-NDC AABB projection (reverse-Z).
+// Returns false if the sphere touches/crosses the near plane (must not be occluded); otherwise writes
+// conservative [ndc_min_x, ndc_max_x], [ndc_min_y, ndc_max_y], and closest reverse-Z `out_max_z`.
+bool project_sphere_ndc_bounds_perspective(
+    const float view_center[3],
+    float radius,
+    float znear,
+    float p00, float p11, float p20, float p21, float p22, float p32,
+    float out_ndc_min[2],
+    float out_ndc_max[2],
+    float& out_max_z
+);
+
+// Compact L2-cache-resident 256x128 Reverse-Z Conservative MIN-Depth Pyramid (174.8 KB, 9 mips).
+// Populated asynchronously from Godot's hardware depth buffer by GraniteHiZProvider (zero GPU sync stall!)
+// and queried losslessly by GraniteClusterBatch3D & GraniteMeshInstance3D using an O(1) center-texel
+// fast-reject + Mara & McGuire bounds + exact close-occluder parallax safety guards.
+struct HiZPyramid {
+    static constexpr int kWidth = 256;
+    static constexpr int kHeight = 128;
+    static constexpr int kMipCount = 9;
+    static constexpr int kTotalFloats = 43691; // 32768 + 8192 + 2048 + 512 + 128 + 32 + 8 + 2 + 1
+    static constexpr int kMipOffsets[kMipCount] = {0, 32768, 40960, 43008, 43520, 43648, 43680, 43688, 43690};
+
+    float data[kTotalFloats] = {};
+    float view_mat[16] = {};   // Column-major world -> Hi-Z view transform
+    float cam_pos[3] = {0.0f, 0.0f, 0.0f};
+    float cam_fwd[3] = {0.0f, 0.0f, -1.0f};
+    float p00 = 1.0f, p11 = 1.0f, p20 = 0.0f, p21 = 0.0f, p22 = 0.0f, p32 = 0.05f;
+    float znear = 0.05f;
+    float aspect = 16.0f / 9.0f;
+    bool is_ortho = false;
+    bool valid = false;
+    uint64_t frame_id = 0;
+    uint64_t generation = 0;
+
+    // Populate Mip 0 (128x64) and build conservative MIN Mips 1..7 (~2 us total).
+    void build_from_mip0(const float* mip0_128x64);
+
+    // Conservative MIN depth across inclusive Mip-0 texel rect [tx0..tx1] x [ty0..ty1] (<= 4 L1 reads).
+    float sample_rect_min(int tx0, int ty0, int tx1, int ty1) const;
+
+    // Returns true ONLY if the sphere (center ALREADY in Hi-Z view space `cv`, world radius `radius`)
+    // is mathematically guaranteed 100% occluded behind opaque geometry even after camera translation `cam_delta`.
+    bool is_view_sphere_occluded(const float cv[3], float radius, float cam_delta) const;
+};
+
 } // namespace granite

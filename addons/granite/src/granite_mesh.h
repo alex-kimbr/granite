@@ -23,6 +23,8 @@ private:
     std::vector<granite::SurfaceDag> _surfaces;
     TypedArray<Material> _materials;
     AABB _aabb;
+    Vector3 _bsphere_center;
+    float _bsphere_radius = 0.0f;
     String _source_file_path;
     uint64_t _file_generation = 1;
     uint64_t _residency_generation = 1;
@@ -73,6 +75,8 @@ public:
     int64_t get_total_vertex_count() const;
     int32_t get_max_lod_levels() const;
     AABB get_aabb() const;
+    Vector3 get_bounding_sphere_center() const { return _bsphere_center; }
+    float get_bounding_sphere_radius() const { return _bsphere_radius; }
     Dictionary get_stats() const;
     Dictionary validate_dag() const;
 
@@ -87,6 +91,16 @@ public:
         bool p_debug_cluster_colors,
         int64_t* out_triangle_count,
         float* out_actual_error = nullptr
+    ) const;
+
+    // Returns true iff every surface (or p_override) is guaranteed static opaque cull-back with no alpha cutout
+    // or vertex displacement — allowing all surfaces to merge into ONE position-only shadow draw call losslessly!
+    bool can_use_merged_opaque_shadow(const Ref<Material>& p_override = Ref<Material>()) const;
+
+    // Builds a single-surface position-only (12 B/vert) vertex-welded, cache+overdraw optimized shadow ArrayMesh.
+    Ref<ArrayMesh> build_merged_shadow_mesh_ex(
+        float p_mesh_error_threshold,
+        int64_t* out_triangle_count = nullptr
     ) const;
 };
 

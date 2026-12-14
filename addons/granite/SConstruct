@@ -22,8 +22,10 @@ if env["platform"] == "windows" and not env.get("use_mingw", False):
         cxx_flags.append("/O2")
     env.Append(CXXFLAGS=cxx_flags)
 else:
-    cxx_flags = ["-std=c++20"]
-    if not is_debug:
+    cxx_flags = ["-std=c++20", "-fno-math-errno"]
+    if is_debug:
+        cxx_flags.append("-O2")
+    else:
         cxx_flags.append("-O3")
     env.Append(CXXFLAGS=cxx_flags)
     if env["platform"] == "windows":

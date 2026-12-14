@@ -53,6 +53,7 @@ private:
     bool _settings_connected = false;
     bool _frustum_culling = true;
     bool _backface_cone_culling = true;
+    bool _hiz_occlusion_culling = true;
     bool _freeze_lod = false;
     int32_t _debug_mode = 0; // 0 = Off, 1 = Cluster Colors, 2 = LOD Level Heatmap, 3 = Error Heatmap
     bool _cast_shadows = true;
@@ -73,6 +74,9 @@ private:
     float _last_znear_local = -1.0f;
     float _last_eff_thresh = -1.0f;
     float _decision_slack = 0.0f;
+    bool _hiz_culled = false;
+    bool _applied_hiz_for_pose = false;
+    uint64_t _last_hiz_gen = 0;
     granite::CameraCutParams _last_cut_params;
     double _editor_accum = 0.0;
 
@@ -124,6 +128,9 @@ public:
 
     void set_backface_cone_culling(bool p_enabled);
     bool get_backface_cone_culling() const;
+
+    void set_hiz_occlusion_culling(bool p_enabled);
+    bool get_hiz_occlusion_culling() const;
 
     void set_freeze_lod(bool p_frozen);
     bool get_freeze_lod() const;

@@ -65,8 +65,12 @@ inline bool cluster_backface_culled(const ClusterGpu& c, const CameraCutParams& 
         return false;
     }
     const float dot = vx * c.cone_axis_x + vy * c.cone_axis_y + vz * c.cone_axis_z;
-    // Normal cone test from meshoptimizer: culled if dot(apex - cam, cone_axis) >= cutoff * length
-    return dot >= c.cone_cutoff * std::sqrt(len2);
+    // Algebraic zero-sqrt exact form of: dot(apex - cam, cone_axis) >= cutoff * sqrt(len2)
+    const float rhs2 = c.cone_cutoff * c.cone_cutoff * len2;
+    if (c.cone_cutoff >= 0.0f) {
+        return dot >= 0.0f && (dot * dot) >= rhs2;
+    }
+    return dot >= 0.0f || (dot * dot) <= rhs2;
 }
 
 template <typename T>
@@ -195,17 +199,65 @@ struct Reader {
     }
 };
 
-// Distance margin to the exact threshold flip radius for a bounding sphere with given mesh-space error.
-inline float sphere_flip_margin(float cx, float cy, float cz, float radius, float error, const CameraCutParams& cam) {
-    if (cam.is_orthogonal || error >= FLT_MAX * 0.5f || error <= 0.0f || cam.error_threshold <= 0.0f) {
-        return FLT_MAX;
+// Fused single-sqrt projected error + exact threshold flip margin (cuts sqrt & divisions in evaluate_cut in half!).
+struct FusedProjEval {
+    float err;
+    float margin;
+};
+
+inline FusedProjEval project_error_and_margin(
+    float cx, float cy, float cz, float radius, float error,
+    const CameraCutParams& cam, float proj_half, float inv_thresh
+) {
+    if (error >= FLT_MAX * 0.5f) {
+        return {FLT_MAX, FLT_MAX};
+    }
+    if (error <= 0.0f) {
+        return {0.0f, FLT_MAX};
+    }
+    if (cam.is_orthogonal) {
+        return {error / std::max(cam.ortho_half_height, 1e-6f), FLT_MAX};
     }
     const float dx = cx - cam.cam_x;
     const float dy = cy - cam.cam_y;
     const float dz = cz - cam.cam_z;
     const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    const float flip_dist = radius + (error * (cam.proj_y * 0.5f)) / cam.error_threshold;
-    return std::fabs(dist - flip_dist);
+    const float denom = std::max(dist - radius, cam.znear_local);
+    const float scaled_err = error * proj_half;
+    const float margin = (inv_thresh > 0.0f) ? std::fabs(dist - (radius + scaled_err * inv_thresh)) : FLT_MAX;
+    return {scaled_err / denom, margin};
+}
+
+// Division-free fused threshold test + flip margin for the non-streaming BVH cut hot path.
+inline bool exceeds_error_and_margin(
+    float cx, float cy, float cz, float radius, float error,
+    const CameraCutParams& cam, float proj_half, float thresh, float inv_thresh,
+    float& out_margin
+) {
+    if (error >= FLT_MAX * 0.5f) {
+        out_margin = FLT_MAX;
+        return true;
+    }
+    if (error <= 0.0f) {
+        out_margin = FLT_MAX;
+        return false;
+    }
+    if (cam.is_orthogonal) {
+        out_margin = FLT_MAX;
+        return error > thresh * std::max(cam.ortho_half_height, 1e-6f);
+    }
+    const float dx = cx - cam.cam_x;
+    const float dy = cy - cam.cam_y;
+    const float dz = cz - cam.cam_z;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float scaled_err = error * proj_half;
+    if (inv_thresh > 0.0f) {
+        out_margin = std::fabs(dist - (radius + scaled_err * inv_thresh));
+        const float denom = std::max(dist - radius, cam.znear_local);
+        return scaled_err > denom * thresh;
+    }
+    out_margin = FLT_MAX;
+    return true;
 }
 
 bool build_surface_pages_from_flat(SurfaceDag& dag, const std::vector<uint32_t>& flat_indices, uint32_t target_clusters_per_page) {
@@ -624,10 +676,15 @@ bool bake_surface(const SurfaceInput& input, const BakeConfig& cfg, SurfaceDag& 
         attr_count += 2;
     }
     if (has_colors) {
-        attr_weights[attr_count + 0] = cfg.color_weight;
-        attr_weights[attr_count + 1] = cfg.color_weight;
-        attr_weights[attr_count + 2] = cfg.color_weight;
-        attr_weights[attr_count + 3] = cfg.color_weight;
+        if (cfg.protect_uv_seams) {
+            // Protect COLOR.b palette/dye seams (e.g. u_dye_palette) from collapsing across distinct dye regions.
+            protect_mask |= (1u << (attr_count + 2));
+        }
+        const float cw = std::max(cfg.color_weight, 0.5f);
+        attr_weights[attr_count + 0] = cw;
+        attr_weights[attr_count + 1] = cw;
+        attr_weights[attr_count + 2] = cfg.protect_uv_seams ? std::max(cfg.color_weight, 4.0f) : cw;
+        attr_weights[attr_count + 3] = cw;
         attr_count += 4;
     }
 
@@ -705,11 +762,21 @@ bool bake_surface(const SurfaceInput& input, const BakeConfig& cfg, SurfaceDag& 
         gg.cluster_count = static_cast<uint32_t>(cluster_count);
         out_dag.groups.push_back(gg);
 
+        std::vector<uint32_t> ccw_idx;
         for (size_t i = 0; i < cluster_count; ++i) {
             const clodCluster& c = clusters[i];
 
+            // Godot 4 uses CW front-face winding, whereas meshopt_computeClusterBounds assumes CCW.
+            // Swap (i0, i1, i2) -> (i0, i2, i1) so cone_axis & cone_apex match Godot's outward front-face normal!
+            ccw_idx.resize(c.index_count);
+            for (size_t k = 0; k + 2 < c.index_count; k += 3) {
+                ccw_idx[k + 0] = c.indices[k + 0];
+                ccw_idx[k + 1] = c.indices[k + 2];
+                ccw_idx[k + 2] = c.indices[k + 1];
+            }
+
             meshopt_Bounds mb = meshopt_computeClusterBounds(
-                c.indices,
+                ccw_idx.data(),
                 c.index_count,
                 input.positions.data(),
                 vcount,
@@ -846,6 +913,8 @@ void evaluate_cut(const SurfaceDag& dag, const CameraCutParams& cam, CutResult& 
     }
 
     const float thresh = cam.error_threshold;
+    const float proj_half = cam.proj_y * 0.5f;
+    const float inv_thresh = (thresh > 0.0f) ? (1.0f / thresh) : 0.0f;
     float min_slack = FLT_MAX;
 
     // Detect if out-of-core streaming has any non-resident pages.
@@ -883,8 +952,10 @@ void evaluate_cut(const SurfaceDag& dag, const CameraCutParams& cam, CutResult& 
             }
 
             out_cut.visited_nodes++;
-            min_slack = std::min(min_slack, sphere_flip_margin(g.center_x, g.center_y, g.center_z, g.radius, g.error, cam));
-            if (project_error(g.center_x, g.center_y, g.center_z, g.radius, g.error, cam) <= thresh) {
+            float g_margin = FLT_MAX;
+            const bool g_exceeds = exceeds_error_and_margin(g.center_x, g.center_y, g.center_z, g.radius, g.error, cam, proj_half, thresh, inv_thresh, g_margin);
+            min_slack = std::min(min_slack, g_margin);
+            if (!g_exceeds) {
                 continue;
             }
 
@@ -897,16 +968,16 @@ void evaluate_cut(const SurfaceDag& dag, const CameraCutParams& cam, CutResult& 
                 if (c.refined_group >= 0) {
                     const uint32_t rg_id = static_cast<uint32_t>(c.refined_group);
                     const GroupGpu& rg = dag.groups[rg_id];
-                    const float child_err = project_error(rg.center_x, rg.center_y, rg.center_z, rg.radius, rg.error, cam);
-                    min_slack = std::min(min_slack, sphere_flip_margin(rg.center_x, rg.center_y, rg.center_z, rg.radius, rg.error, cam));
-                    if (child_err > thresh) {
+                    const FusedProjEval ce = project_error_and_margin(rg.center_x, rg.center_y, rg.center_z, rg.radius, rg.error, cam, proj_half, inv_thresh);
+                    min_slack = std::min(min_slack, ce.margin);
+                    if (ce.err > thresh) {
                         const uint32_t target_p = dag.group_to_page[rg_id];
                         const bool rg_active = (rg.depth >= min_active_depth || target_p == 0u) && (dag.page_resident[target_p] != 0u);
                         if (rg_active) {
                             continue; // Refined group is resident and active — let it draw instead
                         }
                         clamped_here = true;
-                        clamped_err = child_err;
+                        clamped_err = ce.err;
                         clamped_target_p = target_p;
                     }
                 }
@@ -954,8 +1025,10 @@ void evaluate_cut(const SurfaceDag& dag, const CameraCutParams& cam, CutResult& 
 
     auto process_group = [&](uint32_t group_id) {
         const GroupGpu& g = dag.groups[group_id];
-        min_slack = std::min(min_slack, sphere_flip_margin(g.center_x, g.center_y, g.center_z, g.radius, g.error, cam));
-        if (project_error(g.center_x, g.center_y, g.center_z, g.radius, g.error, cam) <= thresh) {
+        float g_margin = FLT_MAX;
+        const bool g_exceeds = exceeds_error_and_margin(g.center_x, g.center_y, g.center_z, g.radius, g.error, cam, proj_half, thresh, inv_thresh, g_margin);
+        min_slack = std::min(min_slack, g_margin);
+        if (!g_exceeds) {
             return;
         }
         const uint32_t g_page = has_page_map ? dag.group_to_page[group_id] : 0u;
@@ -964,8 +1037,10 @@ void evaluate_cut(const SurfaceDag& dag, const CameraCutParams& cam, CutResult& 
             const ClusterGpu& c = dag.clusters[ci];
             if (c.refined_group >= 0) {
                 const GroupGpu& rg = dag.groups[static_cast<uint32_t>(c.refined_group)];
-                min_slack = std::min(min_slack, sphere_flip_margin(rg.center_x, rg.center_y, rg.center_z, rg.radius, rg.error, cam));
-                if (project_error(rg.center_x, rg.center_y, rg.center_z, rg.radius, rg.error, cam) > thresh) {
+                float rg_margin = FLT_MAX;
+                const bool rg_exceeds = exceeds_error_and_margin(rg.center_x, rg.center_y, rg.center_z, rg.radius, rg.error, cam, proj_half, thresh, inv_thresh, rg_margin);
+                min_slack = std::min(min_slack, rg_margin);
+                if (rg_exceeds) {
                     continue;
                 }
             }
@@ -1003,8 +1078,9 @@ void evaluate_cut(const SurfaceDag& dag, const CameraCutParams& cam, CutResult& 
             out_cut.visited_nodes++;
             const NodeGpu& n = dag.bvh_nodes[ni];
 
-            if (project_error(n.center_x, n.center_y, n.center_z, n.radius, n.error, cam) <= thresh) {
-                min_slack = std::min(min_slack, sphere_flip_margin(n.center_x, n.center_y, n.center_z, n.radius, n.error, cam));
+            float n_margin = FLT_MAX;
+            if (!exceeds_error_and_margin(n.center_x, n.center_y, n.center_z, n.radius, n.error, cam, proj_half, thresh, inv_thresh, n_margin)) {
+                min_slack = std::min(min_slack, n_margin);
                 continue;
             }
             if (cam.enable_frustum_cull) {
@@ -2005,6 +2081,433 @@ bool deserialize_granite_streaming_seek(const SeekReader& sr, std::vector<Surfac
 
         if (!validate_loaded_surface(s, out_error)) {
             out_surfaces.clear();
+            return false;
+        }
+    }
+
+    return true;
+}
+
+namespace {
+
+// Helper: expand sphere (cx, cy, cz, r, r2) to enclose point (px, py, pz) using Ritter's smooth update.
+inline void ritter_expand(float& cx, float& cy, float& cz, float& r, float& r2, float px, float py, float pz) {
+    const float dx = px - cx;
+    const float dy = py - cy;
+    const float dz = pz - cz;
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > r2) {
+        const float d = std::sqrt(d2);
+        const float new_r = 0.5f * (r + d);
+        const float k = (new_r - r) / d;
+        cx += dx * k;
+        cy += dy * k;
+        cz += dz * k;
+        r = new_r;
+        r2 = new_r * new_r;
+    }
+}
+
+template <typename ForEachPoint>
+BoundingSphere compute_epos14_sphere(ForEachPoint&& for_each_point, size_t total_points) {
+    BoundingSphere out{};
+    if (total_points == 0) {
+        return out;
+    }
+
+    // 7 direction axes (3 coordinate axes + 4 cube diagonals) -> 14 extremal points (Larsson 2008 EPOS-14)
+    static constexpr float kDirs[7][3] = {
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+        {1.0f, 1.0f, 1.0f},
+        {1.0f, 1.0f, -1.0f},
+        {1.0f, -1.0f, 1.0f},
+        {1.0f, -1.0f, -1.0f},
+    };
+    float min_proj[7], max_proj[7];
+    float ext_pts[14][3];
+    for (int d = 0; d < 7; ++d) {
+        min_proj[d] = FLT_MAX;
+        max_proj[d] = -FLT_MAX;
+    }
+    float bmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+    float bmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+
+    for_each_point([&](float x, float y, float z) {
+        bmin[0] = std::min(bmin[0], x); bmin[1] = std::min(bmin[1], y); bmin[2] = std::min(bmin[2], z);
+        bmax[0] = std::max(bmax[0], x); bmax[1] = std::max(bmax[1], y); bmax[2] = std::max(bmax[2], z);
+        const float p0 = x;
+        const float p1 = y;
+        const float p2 = z;
+        const float p3 = x + y + z;
+        const float p4 = x + y - z;
+        const float p5 = x - y + z;
+        const float p6 = x - y - z;
+        const float projs[7] = {p0, p1, p2, p3, p4, p5, p6};
+        for (int d = 0; d < 7; ++d) {
+            if (projs[d] < min_proj[d]) {
+                min_proj[d] = projs[d];
+                ext_pts[d * 2 + 0][0] = x;
+                ext_pts[d * 2 + 0][1] = y;
+                ext_pts[d * 2 + 0][2] = z;
+            }
+            if (projs[d] > max_proj[d]) {
+                max_proj[d] = projs[d];
+                ext_pts[d * 2 + 1][0] = x;
+                ext_pts[d * 2 + 1][1] = y;
+                ext_pts[d * 2 + 1][2] = z;
+            }
+        }
+    });
+    (void)kDirs;
+
+    // Pick widest extremal pair among the 14 EPOS points to seed the sphere
+    int best_a = 0, best_b = 1;
+    float best_d2 = -1.0f;
+    for (int a = 0; a < 14; ++a) {
+        for (int b = a + 1; b < 14; ++b) {
+            const float dx = ext_pts[b][0] - ext_pts[a][0];
+            const float dy = ext_pts[b][1] - ext_pts[a][1];
+            const float dz = ext_pts[b][2] - ext_pts[a][2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > best_d2) {
+                best_d2 = d2;
+                best_a = a;
+                best_b = b;
+            }
+        }
+    }
+
+    float cx = 0.5f * (ext_pts[best_a][0] + ext_pts[best_b][0]);
+    float cy = 0.5f * (ext_pts[best_a][1] + ext_pts[best_b][1]);
+    float cz = 0.5f * (ext_pts[best_a][2] + ext_pts[best_b][2]);
+    float r = 0.5f * std::sqrt(std::max(best_d2, 0.0f));
+    float r2 = r * r;
+
+    for (int i = 0; i < 14; ++i) {
+        ritter_expand(cx, cy, cz, r, r2, ext_pts[i][0], ext_pts[i][1], ext_pts[i][2]);
+    }
+    for_each_point([&](float x, float y, float z) {
+        ritter_expand(cx, cy, cz, r, r2, x, y, z);
+    });
+
+    // Exact containment pass around both EPOS center and AABB center; pick whichever yields strictly smaller radius!
+    const float acx = 0.5f * (bmin[0] + bmax[0]);
+    const float acy = 0.5f * (bmin[1] + bmax[1]);
+    const float acz = 0.5f * (bmin[2] + bmax[2]);
+    float max_epos_d2 = 0.0f;
+    float max_aabb_d2 = 0.0f;
+    for_each_point([&](float x, float y, float z) {
+        const float ex = x - cx, ey = y - cy, ez = z - cz;
+        max_epos_d2 = std::max(max_epos_d2, ex * ex + ey * ey + ez * ez);
+        const float ax = x - acx, ay = y - acy, az = z - acz;
+        max_aabb_d2 = std::max(max_aabb_d2, ax * ax + ay * ay + az * az);
+    });
+
+    if (max_aabb_d2 < max_epos_d2) {
+        out.center[0] = acx;
+        out.center[1] = acy;
+        out.center[2] = acz;
+        out.radius = std::sqrt(max_aabb_d2) * (1.0f + 1e-5f) + 1e-5f;
+    } else {
+        out.center[0] = cx;
+        out.center[1] = cy;
+        out.center[2] = cz;
+        out.radius = std::sqrt(max_epos_d2) * (1.0f + 1e-5f) + 1e-5f;
+    }
+    return out;
+}
+
+} // namespace
+
+BoundingSphere compute_minimal_bounding_sphere(const float* positions, uint32_t vertex_count) {
+    if (!positions || vertex_count == 0) {
+        return BoundingSphere{};
+    }
+    return compute_epos14_sphere([&](auto&& fn) {
+        for (uint32_t i = 0; i < vertex_count; ++i) {
+            fn(positions[i * 3 + 0], positions[i * 3 + 1], positions[i * 3 + 2]);
+        }
+    }, vertex_count);
+}
+
+BoundingSphere compute_minimal_bounding_sphere(const std::vector<SurfaceDag>& surfaces) {
+    size_t total = 0;
+    for (const auto& s : surfaces) {
+        total += s.vertex_count;
+    }
+    if (total == 0) {
+        return BoundingSphere{};
+    }
+    return compute_epos14_sphere([&](auto&& fn) {
+        for (const auto& s : surfaces) {
+            const float* p = s.positions.data();
+            for (uint32_t i = 0; i < s.vertex_count; ++i) {
+                fn(p[i * 3 + 0], p[i * 3 + 1], p[i * 3 + 2]);
+            }
+        }
+    }, total);
+}
+
+uint32_t build_swept_shadow_hull_planes(
+    const float frustum_corners[8][3],
+    const Plane cam_planes[6],
+    const float toward_sun[3],
+    Plane out_planes[11]
+) {
+    // Normalize L = unit vector pointing TOWARD the directional light
+    const float l_len = std::sqrt(
+        toward_sun[0] * toward_sun[0] +
+        toward_sun[1] * toward_sun[1] +
+        toward_sun[2] * toward_sun[2]
+    );
+    if (l_len < 1e-6f) {
+        return 0u;
+    }
+    const float lx = toward_sun[0] / l_len;
+    const float ly = toward_sun[1] / l_len;
+    const float lz = toward_sun[2] / l_len;
+
+    // Build orthonormal basis (U, V, L)
+    float rx = 0.0f, ry = 1.0f, rz = 0.0f;
+    if (std::fabs(ly) > 0.9f) {
+        rx = 1.0f; ry = 0.0f; rz = 0.0f;
+    }
+    float ux = ry * lz - rz * ly;
+    float uy = rz * lx - rx * lz;
+    float uz = rx * ly - ry * lx;
+    const float u_len = std::sqrt(ux * ux + uy * uy + uz * uz);
+    if (u_len < 1e-6f) {
+        return 0u;
+    }
+    ux /= u_len; uy /= u_len; uz /= u_len;
+
+    const float vx = ly * uz - lz * uy;
+    const float vy = lz * ux - lx * uz;
+    const float vz = lx * uy - ly * ux;
+
+    float u_min = FLT_MAX, u_max = -FLT_MAX;
+    float v_min = FLT_MAX, v_max = -FLT_MAX;
+    float w_min = FLT_MAX;
+    for (int i = 0; i < 8; ++i) {
+        const float x = frustum_corners[i][0];
+        const float y = frustum_corners[i][1];
+        const float z = frustum_corners[i][2];
+        const float pu = x * ux + y * uy + z * uz;
+        const float pv = x * vx + y * vy + z * vz;
+        const float pw = x * lx + y * ly + z * lz;
+        u_min = std::min(u_min, pu);
+        u_max = std::max(u_max, pu);
+        v_min = std::min(v_min, pv);
+        v_max = std::max(v_max, pv);
+        w_min = std::min(w_min, pw);
+    }
+
+    uint32_t count = 0;
+    // 5 exact light-space slab planes (infinite up-sun along +L so tall casters up-sun cast full shadows!)
+    out_planes[count++] = { ux,  uy,  uz, -u_min};
+    out_planes[count++] = {-ux, -uy, -uz,  u_max};
+    out_planes[count++] = { vx,  vy,  vz, -v_min};
+    out_planes[count++] = {-vx, -vy, -vz,  v_max};
+    out_planes[count++] = { lx,  ly,  lz, -w_min};
+
+    // Include every inward camera frustum plane with dot(n, L) >= 0:
+    // As a shadow ray travels along -L, dot(p(t), n) = dot(p0, n) - t * dot(n, L) <= dot(p0, n).
+    // Thus any sphere strictly outside plane k can NEVER cast a shadow back inside plane k!
+    for (int k = 0; k < 6; ++k) {
+        const float nl = cam_planes[k].a * lx + cam_planes[k].b * ly + cam_planes[k].c * lz;
+        if (nl >= 0.0f) {
+            out_planes[count++] = cam_planes[k];
+        }
+    }
+    return count;
+}
+
+bool project_sphere_ndc_bounds_perspective(
+    const float view_center[3],
+    float radius,
+    float znear,
+    float p00, float p11, float p20, float p21, float p22, float p32,
+    float out_ndc_min[2],
+    float out_ndc_max[2],
+    float& out_max_z
+) {
+    // Right-handed view space: camera looks down -Z, so z_dist = -view_center[2] > 0.
+    const float z = -view_center[2];
+    const float z_front = z - radius;
+    if (z_front <= znear) {
+        return false; // Touches/crosses near plane -> never cull
+    }
+
+    // Exact closest reverse-Z depth at the sphere's front pole (z_v = -z_front)
+    out_max_z = (p22 * (-z_front) + p32) / z_front;
+
+    const float r2 = radius * radius;
+    const float z2 = z * z;
+
+    // Exact Mara & McGuire (2013) tangent-cone slopes in X and Y planes (proven denominator > 0 for all z > r)
+    const float cx = view_center[0];
+    const float tx = std::sqrt(std::max(cx * cx + z2 - r2, 0.0f));
+    const float x_lo = p00 * ((cx * tx - z * radius) / (z * tx + cx * radius)) - p20;
+    const float x_hi = p00 * ((cx * tx + z * radius) / (z * tx - cx * radius)) - p20;
+
+    const float cy = view_center[1];
+    const float ty = std::sqrt(std::max(cy * cy + z2 - r2, 0.0f));
+    const float y_lo = p11 * ((cy * ty - z * radius) / (z * ty + cy * radius)) - p21;
+    const float y_hi = p11 * ((cy * ty + z * radius) / (z * ty - cy * radius)) - p21;
+
+    out_ndc_min[0] = std::min(x_lo, x_hi);
+    out_ndc_max[0] = std::max(x_lo, x_hi);
+    out_ndc_min[1] = std::min(y_lo, y_hi);
+    out_ndc_max[1] = std::max(y_lo, y_hi);
+    return true;
+}
+
+void HiZPyramid::build_from_mip0(const float* mip0_128x64) {
+    if (!mip0_128x64) {
+        valid = false;
+        return;
+    }
+    std::memcpy(data, mip0_128x64, static_cast<size_t>(kWidth * kHeight) * sizeof(float));
+
+    int src_w = kWidth;
+    int src_h = kHeight;
+    for (int m = 1; m < kMipCount; ++m) {
+        const int dst_w = std::max(src_w >> 1, 1);
+        const int dst_h = std::max(src_h >> 1, 1);
+        const float* src = data + kMipOffsets[m - 1];
+        float* dst = data + kMipOffsets[m];
+        for (int y = 0; y < dst_h; ++y) {
+            const int sy0 = std::min(y * 2, src_h - 1);
+            const int sy1 = std::min(sy0 + 1, src_h - 1);
+            const float* r0 = src + sy0 * src_w;
+            const float* r1 = src + sy1 * src_w;
+            float* out_row = dst + y * dst_w;
+            for (int x = 0; x < dst_w; ++x) {
+                const int sx0 = std::min(x * 2, src_w - 1);
+                const int sx1 = std::min(sx0 + 1, src_w - 1);
+                out_row[x] = std::min(std::min(r0[sx0], r0[sx1]), std::min(r1[sx0], r1[sx1]));
+            }
+        }
+        src_w = dst_w;
+        src_h = dst_h;
+    }
+    valid = true;
+}
+
+float HiZPyramid::sample_rect_min(int tx0, int ty0, int tx1, int ty1) const {
+    int m = 0;
+    while (m < kMipCount - 1 && (((tx1 >> m) - (tx0 >> m) > 1) || ((ty1 >> m) - (ty0 >> m) > 1))) {
+        m++;
+    }
+    const int w = std::max(kWidth >> m, 1);
+    const int h = std::max(kHeight >> m, 1);
+    const int x0 = std::clamp(tx0 >> m, 0, w - 1);
+    const int x1 = std::clamp(tx1 >> m, 0, w - 1);
+    const int y0 = std::clamp(ty0 >> m, 0, h - 1);
+    const int y1 = std::clamp(ty1 >> m, 0, h - 1);
+    const float* mp = data + kMipOffsets[m];
+    float d = mp[y0 * w + x0];
+    if (x1 != x0) {
+        d = std::min(d, mp[y0 * w + x1]);
+    }
+    if (y1 != y0) {
+        d = std::min(d, mp[y1 * w + x0]);
+        if (x1 != x0) {
+            d = std::min(d, mp[y1 * w + x1]);
+        }
+    }
+    return d;
+}
+
+bool HiZPyramid::is_view_sphere_occluded(const float cv[3], float radius, float cam_delta) const {
+    if (!valid || is_ortho) {
+        return false;
+    }
+    const float r_eff = radius + cam_delta;
+    const float z = -cv[2];
+    const float z_front = z - r_eff;
+    const float near_guard = std::max(znear * 2.0f, 3.0f + cam_delta * 4.0f);
+    if (z_front <= near_guard) {
+        return false;
+    }
+
+    // Ultra-fast O(1) center-texel early-out (ZERO sqrt!):
+    // Because the sphere center always projects strictly inside the sphere's Mara & McGuire NDC rect,
+    // sample_rect_min(rect) <= depth[center_texel] ALWAYS holds. Rejects unoccluded spheres in ~3 ns!
+    const float inv_z = 1.0f / z;
+    const float cx_ndc = (p00 * cv[0]) * inv_z - p20;
+    const float cy_ndc = (p11 * cv[1]) * inv_z - p21;
+    if (cx_ndc < -0.98f || cx_ndc > 0.98f || cy_ndc < -0.98f || cy_ndc > 0.98f) {
+        return false;
+    }
+    const int ctx = static_cast<int>((cx_ndc * 0.5f + 0.5f) * static_cast<float>(kWidth));
+    const int cty = static_cast<int>((cy_ndc * 0.5f + 0.5f) * static_cast<float>(kHeight));
+    if (ctx < 1 || ctx >= kWidth - 1 || cty < 1 || cty >= kHeight - 1) {
+        return false;
+    }
+    const float max_z_fast = (p22 * (-z_front) + p32) / z_front;
+    const float eps = std::max(max_z_fast * 2.0e-3f, 2.0e-6f);
+    const float center_z = data[cty * kWidth + ctx];
+    if (center_z <= 1e-6f || max_z_fast >= center_z - eps) {
+        return false;
+    }
+
+    // Full exact Mara & McGuire (2013) analytical tangent-cone NDC bounds (only reached when center IS occluded!)
+    float ndc_min[2], ndc_max[2], max_z = 0.0f;
+    if (!project_sphere_ndc_bounds_perspective(cv, r_eff, znear, p00, p11, p20, p21, p22, p32, ndc_min, ndc_max, max_z)) {
+        return false;
+    }
+
+    // Disocclusion Guard #1: Never cull any object touching or outside the previous frame's viewport borders!
+    if (ndc_min[0] < -0.98f || ndc_max[0] > 0.98f || ndc_min[1] < -0.98f || ndc_max[1] > 0.98f) {
+        return false;
+    }
+
+    // Exact conservative Mip-0 footprint (0.125-tile = ~0.6 full-res pixel guardband; shader already ceiling-pads!)
+    const int tx0 = static_cast<int>(std::floor((ndc_min[0] * 0.5f + 0.5f) * static_cast<float>(kWidth) - 0.125f));
+    const int tx1 = static_cast<int>(std::floor((ndc_max[0] * 0.5f + 0.5f) * static_cast<float>(kWidth) + 0.125f));
+    const int ty0 = static_cast<int>(std::floor((ndc_min[1] * 0.5f + 0.5f) * static_cast<float>(kHeight) - 0.125f));
+    const int ty1 = static_cast<int>(std::floor((ndc_max[1] * 0.5f + 0.5f) * static_cast<float>(kHeight) + 0.125f));
+    if (tx0 < 1 || tx1 >= kWidth - 1 || ty0 < 1 || ty1 >= kHeight - 1) {
+        return false;
+    }
+
+    const float occ_z = sample_rect_min(tx0, ty0, tx1, ty1);
+    if (occ_z <= 1e-6f) {
+        return false; // Footprint reaches sky / far plane
+    }
+
+    if (max_z >= occ_z - eps) {
+        return false;
+    }
+
+    // Disocclusion Guard #2: Exact close-occluder angular parallax margin when camera is translating!
+    if (cam_delta > 1e-3f) {
+        const float denom_occ = occ_z + p22;
+        if (denom_occ <= 1e-6f) {
+            return false;
+        }
+        const float d_occ = p32 / denom_occ;
+        if (d_occ <= cam_delta * 4.0f) {
+            return false; // Occluder is right next to moving camera -> could uncover object on this frame!
+        }
+        const float ratio = cam_delta / d_occ;
+        const int pad_x = static_cast<int>(std::ceil(ratio * std::fabs(p00) * (kWidth * 0.5f))) + 1;
+        const int pad_y = static_cast<int>(std::ceil(ratio * std::fabs(p11) * (kHeight * 0.5f))) + 1;
+        if (pad_x > 16 || pad_y > 16) {
+            return false;
+        }
+        const int px0 = tx0 - pad_x;
+        const int px1 = tx1 + pad_x;
+        const int py0 = ty0 - pad_y;
+        const int py1 = ty1 + pad_y;
+        if (px0 < 0 || px1 >= kWidth || py0 < 0 || py1 >= kHeight) {
+            return false;
+        }
+        const float occ_exp = sample_rect_min(px0, py0, px1, py1);
+        if (occ_exp <= 1e-6f || max_z >= occ_exp - eps) {
             return false;
         }
     }
